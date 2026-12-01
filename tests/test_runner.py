@@ -162,7 +162,7 @@ class Harness:
         self.logical_calls.append((low, high, start, end, months))
         return ex.generate_windows(JAN1, datetime(2026, 1, 20), 15, include_null_window=include_null_window)
 
-    def down_load(self, conn, config, start, end):
+    def down_load(self, conn, config, start, end, production_columns=None):
         self.down_loads.append((config["source_table"], start, end))
         return da.DownAggregate.empty(config)
 
@@ -286,6 +286,27 @@ def test_a_failed_parent_blocks_its_children_but_not_independent_tables():
     assert h.tracker.of("fail_table")[0][1:] == ("RUN1", "customer_information", "RuntimeError: boom")
     assert "customer_information did not complete" in h.tracker.of("block_table")[0][3]
     assert [n for n, _ in h.loaded] == ["down_category"]
+
+
+def test_a_table_missing_from_the_source_is_skipped_not_failed():
+    h = Harness()
+    exists = lambda conn, m: m.name != "customer_information"          # True = the source has the table
+    with mock.patch.object(runner, "source_table_exists", exists):
+        r = h.run(["customer_information", "component_information", "down_category"])
+    assert status_of(r) == {"customer_information": "not_in_source", "component_information": "completed",
+                            "down_category": "completed"}                   # its child is NOT blocked
+    assert r.status == "completed"
+    assert "customer_information" not in [n for n, _ in h.loaded]
+    assert h.tracker.of("skip_table")[0][1:3] == ("RUN1", "customer_information")
+    assert not h.tracker.of("fail_table") and not h.tracker.of("block_table")
+    assert "no table dbo." in r.outcomes[0].error
+
+
+def test_an_unreadable_source_check_does_not_skip_the_table():
+    h = Harness()
+    with mock.patch.object(runner, "source_table_exists", lambda conn, m: None):
+        r = h.run(["customer_information"])
+    assert status_of(r) == {"customer_information": "completed"}
 
 
 def test_rows_that_vanish_without_an_exception_are_an_error():

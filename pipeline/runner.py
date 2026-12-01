@@ -22,8 +22,8 @@ from pipeline.log_setup import get_logger, log_context, setup_logging
 from pipeline.lookups import LookupCache
 from pipeline.mapping_config import MappingSet, TableMapping, table_dependencies
 from pipeline.planner import plan_run, validate_selection
-from pipeline.progress import NULL_PROGRESS
-from pipeline.schema_adapt import adapt_to_source, list_source_columns
+from pipeline.progress import NOT_IN_SOURCE, NULL_PROGRESS
+from pipeline.schema_adapt import adapt_to_source, list_source_columns, source_table_exists, table_exists
 from pipeline.target_schema import read_target_schema, read_unique_keys
 from pipeline.transform import TransformContext, TransformResult, duplicate_key_sets, transform_batch
 
@@ -102,13 +102,40 @@ def _reference_tables(ms : MappingSet , names : list[str]) -> set[str]:
     return found
 
 
+def _reference_columns(ms : MappingSet , table : str) -> list[str]:
+    """The columns of a reference table that the mappings read (for an empty stand-in when the source lacks it)."""
+    found = {"DownId"}
+    for m in ms.tables.values():
+        for col in m.columns:
+            if col.rule == "exists_in" and col.params.get("table") == table:
+                found.add(col.params["column"])
+            names_from = col.params.get("predefined_names_from")
+            if names_from and names_from.split(".")[0] == table:
+                found.add(names_from.split(".")[1])
+    return sorted(found)
+
+
+def _read_references(ms : MappingSet , names : list[str] , src_conn , log) -> dict[str, pl.DataFrame]:
+    """Read each reference table once. A source database that does not have one (an older design) gets an EMPTY
+    stand-in, so the run goes on: for PredefinedDownCodeInfo that means 'no down code is predefined'."""
+    references : dict[str, pl.DataFrame] = {}
+    for name in _reference_tables(ms, names):
+        if table_exists(src_conn, name) is False:
+            references[name] = pl.DataFrame(schema={c: pl.String for c in _reference_columns(ms, name)})
+            log.warning("reference table dbo.%s is not in the source database: treated as empty", name)
+        else:
+            references[name] = ex.extract_reference_table(src_conn, name)
+    return references
+
+
 class SeenKeys:
     """Duplicate check ACROSS the chunks of one load (a table, or one autodata batch). The transform already
     removes duplicates inside a chunk; this remembers the keys of the chunks before, so a row whose key was
     already loaded in this load is an exception ('duplicate_key') instead of a second copy. The first row stays."""
 
     def __init__(self , m : TableMapping , ctx : TransformContext | None = None):
-        self.key_sets = duplicate_key_sets(m, ctx.unique_keys if ctx is not None else None)
+        self.key_sets = duplicate_key_sets(m, ctx.unique_keys if ctx is not None else None,
+                                         ctx.default_filled if ctx is not None else frozenset())
         self.seen : dict[tuple, pl.DataFrame] = {}
 
     def filter(self , result : TransformResult) -> TransformResult:
@@ -203,7 +230,7 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
     load_time = datetime.now()
 
     try:
-        references = {name: ex.extract_reference_table(src_conn, name) for name in _reference_tables(ms, order)}
+        references = _read_references(ms, order, src_conn, log)
         cache = LookupCache(tgt_conn, ms.tables)
 
         if options.progress is not None:          # count the source once, so the page can show a percentage
@@ -236,6 +263,15 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
                 tracker.start_table(run_id, name)
                 progress.table_started(name)
                 try:
+                    if source_table_exists(src_conn, m) is False:       # an older source design: nothing to migrate
+                        reason = f"the source database has no table {(m.raw.get('source') or {}).get('schema', 'dbo')}.{m.src_table}"
+                        outcome.status, outcome.error = NOT_IN_SOURCE, reason
+                        tracker.skip_table(run_id, name, reason)
+                        progress.table_finished(name, NOT_IN_SOURCE, error=reason)
+                        log.warning("not in source, skipped: %s", reason)
+                        outcome.seconds = (datetime.now() - started).total_seconds()
+                        continue
+
                     schema_name = ld.target_schema_name(m)
                     ctx = TransformContext(
                         load_time=load_time,
@@ -252,6 +288,11 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
                     for note in adaptation.notes:
                         log.warning("mapping adapted: %s", note)
                     outcome.adapted = adaptation.dropped
+                    # a column left out because the source lacks it gets the target's constant default in every row:
+                    # it can no longer tell two rows apart, so it leaves the duplicate check (a NULL default never collides)
+                    ctx.default_filled = frozenset(
+                        d["dst"] for d in adaptation.dropped
+                        if d["dst"] in ctx.target_schema and ctx.target_schema[d["dst"]].default_kind in ("literal", "now"))
                     if adaptation.blockers:
                         raise ValueError("; ".join(adaptation.blockers))
 
@@ -429,7 +470,9 @@ def _plan_totals(ms , order , options , src_conn , tgt_conn , tracker , real) ->
     for name in order:
         m = ms.tables[name]
         try:
-            if "batching" in m.raw:
+            if source_table_exists(src_conn, m) is False:
+                totals[name] = 0                   # not in this source database: nothing to read
+            elif "batching" in m.raw:
                 try:
                     windows, _, _, _, column = _plan_windows(m, options, src_conn, tgt_conn)
                     done = _trusted_done_windows(m, tracker, tgt_conn) if (real and options.resume) else set()
@@ -479,6 +522,7 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
             log.info("maxtime: %d machine(s) taken from the windows an earlier run completed", seeded)
 
     down_cfg = m.raw.get("down_aggregate")           # sums of ShiftDownTimeDetails per production key (pipeline/down_aggregate.py)
+    production_columns = list_source_columns(src_conn, m) if down_cfg else None   # to leave out key columns this source lacks
 
     expected_total = 0
     for number, (w_start, w_end) in enumerate(windows, start=1):
@@ -505,7 +549,7 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
                 if lookback is not None:
                     prod_icd_cycles = ex.extract_batch_prod_icd_cycles(src_conn, m, machines, w_start, w_end, lookback)
                 # the down columns: the down rows of this window are summed once and added to every chunk
-                down = DownAggregate.load(src_conn, down_cfg, w_start, w_end) if down_cfg else None
+                down = DownAggregate.load(src_conn, down_cfg, w_start, w_end, production_columns) if down_cfg else None
                 extra = {"down": down} if down is not None else {}
                 batches = ex.extract_batches(src_conn, m, where, params, batch_size=options.batch_size,
                                              icd_lookback_seconds=lookback, prod_icd_cycles=prod_icd_cycles, **extra)

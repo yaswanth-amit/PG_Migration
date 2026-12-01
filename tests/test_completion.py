@@ -41,6 +41,14 @@ def test_a_clean_rehearsal_says_nothing_was_kept_and_is_not_called_100_percent_m
     assert "100% migrated" not in r["headline"]
 
 
+def test_a_table_not_in_the_source_database_is_no_problem_and_is_said_so():
+    tables = [table("a"), table("roles", "not_in_source", total=0, read=0, loaded=0, error="the source database has no table dbo.X")]
+    r = completion.check(snapshot(tables), {"mode": "real", "tables": None, "start": None, "end": None, "max_windows": 0})
+    assert r["verdict"] == "complete" and not r["problems"]
+    assert "1 not in this source database" in r["headline"]
+    assert "older design" in [t for t in r["tables"] if t["table"] == "roles"][0]["note"]
+
+
 def test_rows_held_back_make_it_not_100_percent_and_name_the_table():
     tables = [table("a"), table("b", "completed_with_exceptions", 100, 100, 97, 3)]
     r = completion.check(snapshot(tables, "completed_with_exceptions"))
@@ -157,7 +165,7 @@ def test_the_package_holds_a_readable_summary_the_counts_the_exceptions_and_the_
                      "Internal use only"):
         assert expected in summary, expected
     tables_csv = z.read("tables.csv").decode("utf-8-sig")
-    assert "table,status,source_rows,rows_read,rows_loaded,rows_held_back,problem,lookup_misses,error" in tables_csv
+    assert "table,status,source_rows,rows_read,rows_loaded,rows_held_back,problem,note,lookup_misses,error" in tables_csv
     assert "customer_iot_id" in tables_csv
     assert "PWD=***" in z.read("run.log").decode("utf-8")
     assert json.loads(z.read("progress.json"))["run_id"].startswith("abcdef12")
@@ -190,3 +198,44 @@ def test_big_files_are_cut_but_the_reason_counts_stay_complete(folders, monkeypa
     assert "Shortened to keep the package small" in z.read("SUMMARY.md").decode()
     assert "| b | duplicate_key | id | 2 |" in z.read("SUMMARY.md").decode()                # still the full count
     assert "duplicate_key,id,2" in z.read("why_rows_were_held_back.csv").decode("utf-8-sig").replace("\r", "")
+
+
+# ---------------------------------------------------------------- a run that continued an earlier one
+def earlier(status="completed", read=100, loaded=100, held=0):
+    return {"status": status, "rows_read": read, "rows_loaded": loaded, "rows_excepted": held}
+
+
+CONTINUE = {"mode": "real", "tables": ["c", "d"], "start": None, "end": None, "max_windows": 0, "continue": True,
+            "skipped": {"a": earlier(), "b": earlier(read=50, loaded=50)}}
+THIS_RUN = [table("c"), table("d", total=20, read=20, loaded=20)]
+
+
+def test_a_continued_run_that_finishes_everything_is_100_percent_and_says_what_was_skipped():
+    r = completion.check(snapshot(THIS_RUN), CONTINUE)
+    assert r["verdict"] == "complete" and "all 4 tables (2 in this run, 2 already done earlier)" in r["headline"]
+    assert r["tables_skipped"] == 2 and r["tables_in_this_run"] == 2 and not r["problems"]
+    assert r["totals"]["rows_loaded"] == 100 + 100 + 50 + 20                   # earlier tables count too
+
+
+def test_the_rest_of_the_tables_is_not_a_limit_when_the_run_was_a_continuation():
+    assert completion.check(snapshot(THIS_RUN), CONTINUE)["limits"] == []
+    chosen = dict(CONTINUE, **{"continue": False, "skipped": {}})              # developer picked a subset: still a limit
+    assert completion.check(snapshot(THIS_RUN), chosen)["verdict"] == "limited"
+
+
+def test_rows_an_earlier_run_held_back_keep_a_continued_run_from_being_called_100_percent():
+    options = dict(CONTINUE, skipped={"a": earlier("completed_with_exceptions", 100, 97, 3), "b": earlier()})
+    r = completion.check(snapshot(THIS_RUN), options)
+    assert r["verdict"] == "incomplete" and "3 row(s) were held back" in r["headline"]
+    assert [p["table"] for p in r["problems"]] == ["a"]
+    assert "by an earlier run, not retried" in r["problems"][0]["problem"]
+
+
+def test_the_package_of_a_continued_run_lists_the_skipped_tables_and_says_it_was_continued(folders):
+    reports, logs = folders
+    _, data = completion.build_package(snapshot(THIS_RUN), CONTINUE, {}, None, datetime(2026, 11, 26), reports, logs)
+    z = open_zip(data)
+    summary = z.read("SUMMARY.md").decode()
+    assert "continued run: 2 table(s) ran now, 2 migrated by an earlier run were skipped" in summary
+    tables_csv = z.read("tables.csv").decode("utf-8-sig")
+    assert "migrated by an earlier run; skipped in this one" in tables_csv and tables_csv.count("\n") >= 5

@@ -60,7 +60,7 @@ def _limits(options : dict | None) -> list[str]:
                       else f"date range from {start:%Y-%m-%d}" if start else f"date range up to {end:%Y-%m-%d}")
     if options.get("max_windows"):
         limits.append(f"only the first {int(options['max_windows'])} windows of the large tables")
-    if options.get("tables"):
+    if options.get("tables") and not options.get("continue"):         # "continue" = the rest, not a chosen subset
         limits.append(f"only {len(options['tables'])} selected table(s)")
     return limits
 
@@ -81,6 +81,8 @@ def table_problem(t : dict, grouped : frozenset | None = None) -> str | None:
     grouped = grouped_tables() if grouped is None else grouped
     status, read, loaded, held = t.get("status"), _n(t.get("rows_read")), _n(t.get("rows_loaded")), _n(t.get("rows_excepted"))
     total = t.get("rows_total")
+    if status == "not_in_source":
+        return None                                      # an older source design: nothing to migrate, not a problem
     if status == "failed":
         return f"failed: {t.get('error') or 'see run.log'}"
     if status in (None, "pending", "running"):
@@ -106,7 +108,20 @@ def check(snapshot : dict | None, options : dict | None = None, grouped : frozen
         tables.append({"table": t["name"], "status": t.get("status"), "source_rows": t.get("rows_total"),
                        "rows_read": _n(t.get("rows_read")), "rows_loaded": _n(t.get("rows_loaded")),
                        "rows_held_back": _n(t.get("rows_excepted")), "problem": table_problem(t, grouped),
-                       "error": t.get("error")})
+                       "error": t.get("error"),
+                       "note": "not in the source database (older design): nothing to migrate"
+                               if t.get("status") == "not_in_source" else ""})
+    in_this_run = len(tables)
+    absent = sum(1 for t in tables if t["status"] == "not_in_source")
+    absent_note = f", {absent} not in this source database" if absent else ""
+    skipped = (options or {}).get("skipped") or {}
+    for name, earlier in skipped.items():            # migrated by an earlier run, so left out of this one
+        held = _n(earlier.get("rows_excepted"))
+        tables.append({"table": name, "status": earlier.get("status"), "source_rows": earlier.get("rows_read"),
+                       "rows_read": _n(earlier.get("rows_read")), "rows_loaded": _n(earlier.get("rows_loaded")),
+                       "rows_held_back": held,
+                       "problem": f"{held:,} row(s) held back (by an earlier run, not retried)" if held else None,
+                       "error": None, "note": "migrated by an earlier run; skipped in this one"})
     problems = [t for t in tables if t["problem"]]
     totals = {"tables": len(tables), "source_rows": sum(_n(t["source_rows"]) for t in tables),
               "rows_read": sum(t["rows_read"] for t in tables), "rows_loaded": sum(t["rows_loaded"] for t in tables),
@@ -115,7 +130,9 @@ def check(snapshot : dict | None, options : dict | None = None, grouped : frozen
     status = snapshot.get("status")
     scope = "would load" if mode != "real" else "loaded"
     result = {"mode": mode, "run_status": status, "problems": problems, "tables": tables, "totals": totals,
-              "limits": limits, "options_known": options is not None}
+              "limits": limits, "options_known": options is not None, "tables_in_this_run": in_this_run,
+              "tables_skipped": len(skipped)}
+    earlier_note = (f" ({in_this_run} in this run, {len(skipped)} already done earlier)" if skipped else "")
 
     if status in RUNNING:
         verdict, headline = "running", "The run is still going."
@@ -136,12 +153,12 @@ def check(snapshot : dict | None, options : dict | None = None, grouped : frozen
                     + f", but the run was limited ({'; '.join(limits)}). This is not the whole source.")
     elif mode != "real":
         verdict = "complete"
-        headline = (f"✅ Rehearsal passed: all {totals['tables']} tables, {totals['rows_loaded']:,} rows {scope}, "
+        headline = (f"✅ Rehearsal passed: all {totals['tables']} tables{earlier_note}, {totals['rows_loaded']:,} rows {scope}, "
                     f"nothing held back. Nothing was kept. The real migration is next.")
     else:
         verdict = "complete"
-        headline = (f"✅ 100% migrated: all {totals['tables']} tables, {totals['rows_loaded']:,} rows {scope}, "
-                    f"nothing held back.")
+        headline = (f"✅ 100% migrated: all {totals['tables']} tables{earlier_note}{absent_note}, "
+                    f"{totals['rows_loaded']:,} rows {scope}, nothing held back.")
     result.update(verdict=verdict, headline=headline)
     return result
 
@@ -229,7 +246,13 @@ def render_summary(snapshot : dict, report : dict, options : dict | None, info :
              f"| Target | {info.get('target', '—')} |"]
     if options:
         limits = report["limits"]
-        lines.append(f"| Scope | {'; '.join(limits) if limits else 'all tables, the whole source'} |")
+        scope_text = "; ".join(limits) if limits else "the whole source"
+        if report.get("tables_skipped"):
+            scope_text = (f"continued run: {report['tables_in_this_run']} table(s) ran now, {report['tables_skipped']} "
+                          f"migrated by an earlier run were skipped; {scope_text}")
+        else:
+            scope_text = f"all tables, {scope_text}"
+        lines.append(f"| Scope | {scope_text} |")
     else:
         lines.append("| Scope | not known (the page was reloaded after the start): check the dates with the engineer |")
     lines += ["", "## Totals", "",
@@ -306,7 +329,7 @@ def build_package(snapshot : dict, options : dict | None = None, info : dict | N
         rows = [dict(t, lookup_misses=json.dumps(misses[t["table"]], default=str) if misses.get(t["table"]) else "")
                 for t in report["tables"]]
         z.writestr("tables.csv", _csv_bytes(rows, ["table", "status", "source_rows", "rows_read", "rows_loaded",
-                                                   "rows_held_back", "problem", "lookup_misses", "error"]))
+                                                   "rows_held_back", "problem", "note", "lookup_misses", "error"]))
         z.writestr("why_rows_were_held_back.csv",
                    _csv_bytes(reasons, ["table", "reason", "column", "rows", "example_key", "meaning"]))
         for table, path in files:

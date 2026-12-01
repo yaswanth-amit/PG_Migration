@@ -76,13 +76,14 @@ columns:
   - {dst: threshold,         src: Threshold, rule: copy}                 # numeric(18,0) -> numeric (see open_questions)
 
   # --- flags (tinyint / int / bit -> boolean; NULL = false, like the live aggregation) ---
-  # prod_effy and threshold_from_co are per down CODE, not per down row: they come from the down code master (down_code_information),
+  # prod_effy and threshold_from_co: when the source down row HAS the column (direct_if_present: prodeffy / ThresholdfromCO) that value is
+  # used as it is (NULL = false). When the source does not have it, they come from the down code master instead (below). They are per down CODE, not per down row: they come from the down code master (down_code_information),
   # the way etl.load_agg_prod_summary_from_autodata sets them. Both source schemas then work (TPM_PGSQL has the columns on the row, Kiswok_11Dec2025 only on the code).
   - {dst: ml_flag,                    src: ML_Flag,           rule: bool, null_as: false}   # management loss
   - {dst: pe_flag,                    src: PE_Flag,           rule: bool, null_as: false}   # minor down (live: minor_down_flag)
-  - {dst: prod_effy,                  src: DownID, rule: lookup, table: down_code_information, match: {down_id: DownID}, predefined_match: {down_id: DownID}, predefined_names_from: PredefinedDownCodeInfo.DownId, return: production_efficiency, report_miss: false, null_as: false}   # operator loss (live: ol_flag): from the down code master, as the live procedure does; an older ShiftDownTimeDetails has no prodeffy column
+  - {dst: prod_effy,                  src: DownID, rule: lookup, direct_if_present: prodeffy, table: down_code_information, match: {down_id: DownID}, predefined_match: {down_id: DownID}, predefined_names_from: PredefinedDownCodeInfo.DownId, return: production_efficiency, report_miss: false, null_as: false}   # operator loss (live: ol_flag): from the down code master, as the live procedure does; an older ShiftDownTimeDetails has no prodeffy column
   - {dst: exclude_from_target,        src: ExcludeFromTarget, rule: bool, null_as: false}
-  - {dst: threshold_from_co,          src: DownID, rule: lookup, table: down_code_information, match: {down_id: DownID}, predefined_match: {down_id: DownID}, predefined_names_from: PredefinedDownCodeInfo.DownId, return: threshold_from_co, report_miss: false, null_as: false}   # from the down code master (live: down_code_information.threshold_from_co); an older ShiftDownTimeDetails has no ThresholdfromCO column
+  - {dst: threshold_from_co,          src: DownID, rule: lookup, direct_if_present: ThresholdfromCO, table: down_code_information, match: {down_id: DownID}, predefined_match: {down_id: DownID}, predefined_names_from: PredefinedDownCodeInfo.DownId, return: threshold_from_co, report_miss: false, null_as: false}   # from the down code master (live: down_code_information.threshold_from_co); an older ShiftDownTimeDetails has no ThresholdfromCO column
   - {dst: ret_per_machine_hour_flag,  src: RetPerMcHour_Flag, rule: bool, null_as: false}
   - {dst: critical_machine_enabled,   src: CriticalMachineEnabled, rule: bool, null_as: false}
 

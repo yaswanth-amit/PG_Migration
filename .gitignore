@@ -24,3 +24,4 @@ venv/
 # config files
 config/connections.yaml
 config/last_connection.json
+config/last_role.json

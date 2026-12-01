@@ -18,7 +18,8 @@ from pipeline.load import REPORT_DIR
 
 BASE_DIR = Path(__file__).resolve().parent.parent      # the project folder
 DONE_STATUSES = ("completed", "completed_with_exceptions")
-FINISHED = DONE_STATUSES + ("failed", "blocked")
+NOT_IN_SOURCE = "not_in_source"        # the source database has no such table: nothing to migrate, not a failure
+FINISHED = DONE_STATUSES + (NOT_IN_SOURCE, "failed", "blocked")
 
 
 def is_offline() -> bool:
@@ -117,6 +118,92 @@ def range_has_data(start : date , end : date , low : date | None , high : date |
     if low is None or high is None:
         return True
     return start <= high and end >= low
+
+
+def fetch_row_counts(ms , names : list[str] , side : str = "both") -> tuple[dict[str, dict] | None, str | None]:
+    """The rows each table holds RIGHT NOW in the source and in the target, counted in the data tables themselves
+    (read-only), never taken from the migration history: after the target was cleared the history still says
+    'completed'. Returns ({table: {"source": n or None, "target": n}}, None), or (None, message) when it cannot
+    be read (callers then fall back to the history). A missing target table counts as 0 rows.
+    side='source' or 'target' counts one database only (the other value is then None / 0): the page counts the
+    target often, because somebody may have cleared it, and the large source only now and then."""
+    if is_offline():
+        return None, "offline mode: the database is not used"
+    try:
+        from contextlib import ExitStack
+
+        from psycopg import errors, sql
+        from pipeline import extract as ex
+        from pipeline.connections import source_connection, target_connection
+        from pipeline.load import target_schema_name
+        from pipeline.schema_adapt import source_table_exists
+        counts : dict[str, dict] = {}
+        with ExitStack() as stack:
+            src = stack.enter_context(source_connection()) if side in ("both", "source") else None
+            tgt = stack.enter_context(target_connection()) if side in ("both", "target") else None
+            for name in names:
+                m = ms.tables[name]
+                missing, source, target = False, None, 0
+                if src is not None:
+                    missing = source_table_exists(src, m) is False
+                    try:
+                        source = 0 if missing else ex.count_source_rows(src, m)
+                    except Exception:           # noqa: BLE001 - unknown source count: the table is not skipped on it
+                        source = None
+                if tgt is not None:
+                    query = sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(target_schema_name(m), m.tgt_table))
+                    try:
+                        with tgt.transaction():     # a savepoint: a missing table must not end the session
+                            target = int(tgt.execute(query).fetchone()[0])
+                    except errors.UndefinedTable:
+                        target = 0
+                counts[name] = {"source": source, "target": target, "missing": missing}
+            if tgt is not None:
+                tgt.rollback()
+        return counts, None
+    except Exception as e:                      # noqa: BLE001 - the page must keep working without the databases
+        return None, f"Cannot check the tables in both databases ({type(e).__name__})."
+
+
+SKIP, MIGRATE, CONTINUE, ATTENTION = "skip", "migrate", "continue", "needs a developer"
+
+
+def plan_tables(names : list[str] , status : dict[str, dict] , counts : dict[str, dict] | None ,
+                windowed : set[str]) -> dict[str, dict]:
+    """What the next run should do with each table, decided from the rows that are really there.
+
+      source has no rows                      -> skip (nothing to migrate)
+      target has no rows                      -> migrate (even when the history says done: the target was cleared)
+      target has rows, history says done      -> skip (already migrated)
+      target has rows, a windowed table with history that is not done -> continue (resumes at its first
+                                                 unfinished window)
+      target has rows, anything else          -> needs a developer: the runner refuses to load into a table that
+                                                 already holds rows, and there is no history to resume from.
+    counts=None (the tables could not be counted) falls back to the history alone."""
+    plan : dict[str, dict] = {}
+    for name in names:
+        row = status.get(name)
+        done = bool(row) and row.get("status") in DONE_STATUSES
+        if counts is None or name not in counts:
+            plan[name] = {"action": SKIP if done else MIGRATE,
+                          "reason": "per the history (the tables could not be counted)"}
+            continue
+        source, target = counts[name].get("source"), counts[name].get("target") or 0
+        if counts[name].get("missing"):
+            plan[name] = {"action": SKIP, "reason": "the source database has no such table (older design)"}
+        elif source == 0:
+            plan[name] = {"action": SKIP, "reason": "the source table is empty"}
+        elif target == 0:
+            plan[name] = {"action": MIGRATE, "reason": ("the history says done, but the target is empty (cleared)"
+                                                        if done else "the target has no rows yet")}
+        elif done:
+            plan[name] = {"action": SKIP, "reason": "already in the target"}
+        elif name in windowed and row:
+            plan[name] = {"action": CONTINUE, "reason": "partly loaded: continues at its first unfinished window"}
+        else:
+            plan[name] = {"action": ATTENTION,
+                          "reason": "the target already has rows but there is no completed run to continue from"}
+    return plan
 
 
 def fetch_status() ->tuple[dict[str, dict], str | None]:
@@ -335,7 +422,7 @@ def summarize_progress(snapshot : dict , now : float | None = None) -> dict:
     active = next((t for t in tables if t.get("status") == "running"), None)
     return {"rows_read": rows_read, "rows_loaded": rows_loaded, "rows_excepted": rows_excepted,
             "rows_total": rows_total, "pct": pct or 0.0, "elapsed": elapsed, "rate": rate, "eta": eta,
-            "tables_total": len(tables), "tables_done": sum(1 for t in tables if t.get("status") in DONE_STATUSES),
+            "tables_total": len(tables), "tables_done": sum(1 for t in tables if t.get("status") in DONE_STATUSES + (NOT_IN_SOURCE,)),
             "tables_failed": sum(1 for t in tables if t.get("status") in ("failed", "blocked")),
             "active_table": active["name"] if active else None,
             "active_stage": active.get("stage") if active else None,

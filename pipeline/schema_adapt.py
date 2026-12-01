@@ -18,6 +18,23 @@ class Adaptation:
     blockers : list[str] = field(default_factory=list)
 
 
+def table_exists(conn , table : str , schema : str = "dbo") -> bool | None:
+    """True/False: the source database has / does not have this table. None: could not be checked
+    (the table is then tried as usual, so a real problem still shows its own error)."""
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    (schema, table))
+        return cur.fetchone()[0] > 0
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def source_table_exists(conn , m : TableMapping) -> bool | None:
+    """Does the source database have the table this mapping reads? (see table_exists)"""
+    return table_exists(conn, m.src_table, (m.raw.get("source") or {}).get("schema", "dbo"))
+
+
 def list_source_columns(conn , m : TableMapping) -> set[str] | None:
     """Lower-case column names of the source table, or None when they cannot be read."""
     src = m.raw.get("source") or {}
@@ -60,8 +77,19 @@ def adapt_to_source(m : TableMapping , source_columns : set[str] | None , target
         return m, result
 
     keep : list[ColumnRule] = []
+    cleaned = False                                         # a direct_if_present hint was taken out of a rule
     for col in m.columns:
         params = dict(col.params)
+        # direct_if_present: use the source row's own column when this source has it, else the rule as written
+        # (for example prod_effy: the row's prodeffy, or the down code master's value by DownID)
+        direct = params.pop("direct_if_present", None)
+        if direct:
+            if str(direct).lower() in source_columns:
+                result.notes.append(f"{col.dst}: taken from the source column '{direct}' on the row")
+                keep.append(ColumnRule(col.dst, direct, "bool", {"null_as": False}))
+                continue
+            col = ColumnRule(col.dst, col.src, col.rule, params)
+            cleaned = True
         # an optional fallback column that is missing is just not used
         fb = params.get("fallback_col")
         if col.rule == "coalesce" and fb and str(fb).lower() not in source_columns:
@@ -85,6 +113,6 @@ def adapt_to_source(m : TableMapping , source_columns : set[str] | None , target
         else:
             result.notes.append(f"{col.dst}: left to the database default ({reason})")
 
-    if not result.dropped and not result.notes:
+    if not result.dropped and not result.notes and not cleaned:
         return m, result
     return replace(m, columns=keep), result

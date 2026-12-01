@@ -9,3 +9,6 @@ primaryColor = "#818cf8"
 
 [browser]
 gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"      # no Deploy button for the site team

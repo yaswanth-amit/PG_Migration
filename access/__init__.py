@@ -1,1 +1,1 @@
-"""Who may use developer mode on the page (see dev_access.py). Kept apart from ui/ and pipeline/ on purpose."""
+"""Who may use the page, and in which role (see roles.py). Kept apart from ui/ and pipeline/ on purpose."""

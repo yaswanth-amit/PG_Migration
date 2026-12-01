@@ -22,6 +22,8 @@ class TransformContext:
     references : dict[str, pl.DataFrame] = field(default_factory=dict)   # for example PredefinedDownCodeInfo
     lookup_misses : dict[str, int] = field(default_factory=dict)         # "table.column" -> rows with no match
     unique_keys : list[list[str]] = field(default_factory=list)          # unique keys read from the target table
+    default_filled : frozenset = frozenset()          # columns left out of the mapping (the source lacks them): the target
+                                                      # fills the same constant default in every row, so they cannot tell rows apart
 
 
 @dataclass
@@ -328,7 +330,8 @@ def _group_table(df : pl.DataFrame , m : TableMapping) -> pl.DataFrame:
 
 # ----------------------------------------------------------------------------- main
 
-def duplicate_key_sets(m : TableMapping , extra : list[list[str]] | None = None) -> list[list[str]]:
+def duplicate_key_sets(m : TableMapping , extra : list[list[str]] | None = None ,
+                       default_filled : frozenset | set = frozenset()) -> list[list[str]]:
     """Target column sets that must be unique in the loaded rows: the primary key, the unique constraints, and
     'dedupe' keys (unique in the migrated data without a database constraint, for example autodata's
     machine_iot_id + st_time). The first row of a key is kept, later ones become 'duplicate_key' exceptions."""
@@ -341,6 +344,7 @@ def duplicate_key_sets(m : TableMapping , extra : list[list[str]] | None = None)
     key_sets.extend(list(k) for k in (extra or []))          # the target table's own unique keys
     unique : list[list[str]] = []
     for keys in key_sets:                                    # each key set once
+        keys = [k for k in keys if k not in default_filled]  # a constant default is the same in every row: it is not part of the key
         if keys and keys not in unique:
             unique.append(keys)
     return unique
@@ -420,7 +424,7 @@ def transform_batch(df : pl.DataFrame , m : TableMapping , ctx : TransformContex
             masks.append((mask_col, "null_in_not_null_column", dst))
 
     # 3. duplicate primary / unique keys inside this batch (the later duplicates cannot be loaded)
-    key_sets = duplicate_key_sets(m, ctx.unique_keys)
+    key_sets = duplicate_key_sets(m, ctx.unique_keys, ctx.default_filled)
     for keys in key_sets:
         if not keys or not all(k in out_cols for k in keys):
             continue
@@ -429,6 +433,17 @@ def transform_batch(df : pl.DataFrame , m : TableMapping , ctx : TransformContex
         mask_col = f"__m{len(masks)}"
         work = work.with_columns(later_duplicate.alias(mask_col))
         masks.append((mask_col, "duplicate_key", ",".join(keys)))
+
+    # 3b. pairs that must be in order (target.not_after: [[first, second]] = first <= second). A generated range such as
+    # tsrange(mst_time, nd_time) makes Postgres reject the WHOLE batch for one row that starts after it ends, so that
+    # row is listed as an exception instead and the others load.
+    for first, second in (m.raw.get("target") or {}).get("not_after") or []:
+        if first in out_cols and second in out_cols:
+            wrong = (pl.col(T + first).is_not_null() & pl.col(T + second).is_not_null()
+                     & (pl.col(T + first) > pl.col(T + second)))
+            mask_col = f"__m{len(masks)}"
+            work = work.with_columns(wrong.alias(mask_col))
+            masks.append((mask_col, "start_after_end", f"{first},{second}"))
 
     # 4. split into loadable rows and exceptions
     if masks:

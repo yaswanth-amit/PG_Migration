@@ -115,6 +115,11 @@ class Tracker:
             cur.execute("UPDATE migration.table_run SET status = 'failed', error = %s, finished_at = now() "
                         "WHERE run_id = %s AND table_name = %s", (error[:2000], run_id, table_name))
 
+    def skip_table(self , run_id : str , table_name : str , reason : str) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("UPDATE migration.table_run SET status = 'skipped', error = %s, finished_at = now() "
+                        "WHERE run_id = %s AND table_name = %s", (reason[:2000], run_id, table_name))
+
     def block_table(self , run_id : str , table_name : str , reason : str) -> None:
         with self.conn.cursor() as cur:
             cur.execute("UPDATE migration.table_run SET status = 'blocked', error = %s "

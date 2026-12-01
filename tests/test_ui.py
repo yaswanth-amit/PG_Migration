@@ -26,11 +26,21 @@ COP = "component_operation_pricing"
 APP = str(Path(__file__).resolve().parents[1] / "ui_app.py")
 
 
-def app(dev=True):
-    """The page in developer mode (the full screen); app(dev=False) is the field screen."""
+SETTINGS = {"source": {"server": "S", "database": "D", "user": "u", "password": "p"},
+            "target": {"host": "h", "port": 5433, "database": "tpm_target", "user": "t", "password": "q"}}
+
+
+def app(dev=True, page=None):
+    """The main screen of a signed-in, connected Developer (the full screen); app(dev=False) is the Field Engineer's.
+    The sign-in and connect screens are tested in test_screens.py."""
     services.latest_progress_path = lambda: None            # the page tests must not read the real logs folder
     at = AppTest.from_file(APP, default_timeout=60)
-    at.session_state["dev"] = dev
+    at.session_state["stage"] = "main"
+    at.session_state["role"] = "Developer" if dev else "Field Engineer"
+    at.session_state["conn_settings"] = SETTINGS
+    at.session_state["conn_sig"] = "sig"
+    if page:
+        at.session_state["main_page"] = page
     return at.run()
 
 
@@ -108,7 +118,7 @@ def test_the_page_starts_without_errors_and_shows_every_table():
     at = app()
     assert not at.exception
     assert len([c for c in at.checkbox if c.key and c.key.startswith("sel_")]) == 30
-    assert len(at.tabs) == 5                                        # Database, Migrate, Live, Mapping, History
+    assert len(at.radio(key="main_page").options) == 4              # Migrate, Live progress, Mapping, History
 
 
 def test_select_all_and_clear():
@@ -162,8 +172,8 @@ def test_autodata_shows_the_window_options():
     assert any(n.key == "max_windows" and n.value == 2 for n in at.number_input)      # rehearsal default
 
 
-def test_the_mapping_tab_shows_the_columns_of_the_chosen_table():
-    at = app()
+def test_the_mapping_page_shows_the_columns_of_the_chosen_table():
+    at = app(page="🗺️ Mapping")
     at.selectbox(key="mapping_choice").set_value("customer_information").run()
     assert not at.exception
     assert any("customerinformation" in m.value for m in at.markdown)

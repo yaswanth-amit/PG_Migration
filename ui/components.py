@@ -23,7 +23,7 @@ CSS = """
 .pill{display:inline-block;padding:3px 11px;border-radius:999px;font-size:.76rem;font-weight:600;white-space:nowrap}
 .track.col{flex-direction:column;align-items:flex-start;gap:0;margin:6px 0}
 .track.col .link{width:3px;height:14px;margin:2px 0 2px 9px}
-.p-pending,.p-not_migrated{background:rgba(100,116,139,.15);color:var(--mut)}
+.p-pending,.p-not_migrated,.p-not_in_source{background:rgba(100,116,139,.15);color:var(--mut)}
 .p-running{background:rgba(79,70,229,.14);color:var(--ac)}
 .p-completed{background:rgba(22,163,74,.14);color:var(--ok)}
 .p-completed_with_exceptions{background:rgba(217,119,6,.15);color:var(--warn)}
@@ -91,7 +91,8 @@ div.stButton>button[kind="primary"]:disabled{background:rgba(100,116,139,.3);box
 
 STATUS_TEXT = {"pending": "Waiting", "running": "In progress", "completed": "Migrated",
                "completed_with_exceptions": "Migrated · some held back", "failed": "Failed",
-               "blocked": "Blocked", "cancelled": "Cancelled", "not_migrated": "Not migrated"}
+               "blocked": "Blocked", "cancelled": "Cancelled", "not_migrated": "Not migrated",
+               "not_in_source": "Not in source database"}
 
 
 def pill(status : str) -> str:
@@ -210,7 +211,7 @@ def table_rows(snapshot : dict) -> str:
     for t in snapshot.get("tables", []):
         status = t.get("status", "pending")
         total, read = t.get("rows_total"), t.get("rows_read", 0)
-        if status in services.DONE_STATUSES:
+        if status in services.DONE_STATUSES or status == services.NOT_IN_SOURCE:
             pct = 1.0
         elif total:
             pct = min(read / total, 1.0)
@@ -232,3 +233,52 @@ def table_rows(snapshot : dict) -> str:
                     f'<span class="num">{count}</span></div>')
     rows.append("</div>")
     return "".join(rows)
+
+
+# ----------------------------------------------------------------------------- the three screens: sign in, connect, main
+CSS_SCREENS = """
+<style>
+[data-testid="stSidebar"],[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"]{display:none}
+.stAppDeployButton,[data-testid="stAppDeployButton"]{display:none}
+.block-container{padding-top:3.6rem !important}
+.topbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 18px;border-radius:14px;color:#fff;background:linear-gradient(120deg,#312e81 0%,#4f46e5 55%,#06b6d4 100%);box-shadow:0 6px 18px rgba(79,70,229,.22)}
+.topbar .name{font-size:1.15rem;font-weight:800;letter-spacing:-.01em}
+.topbar .who{background:rgba(255,255,255,.2);border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:3px 12px;font-size:.78rem;font-weight:700}
+.topbar .where{margin-left:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:.8rem}
+.topbar .where span{background:rgba(255,255,255,.14);border-radius:8px;padding:3px 10px}
+.brand{text-align:center;margin:6vh 0 16px}
+.brand .logo{font-size:2.8rem;line-height:1}
+.brand h1{margin:6px 0 2px;font-size:1.7rem;font-weight:800;letter-spacing:-.02em}
+.brand p{margin:0;color:var(--mut);font-size:.95rem}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:2px 0 12px}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 16px}
+.tile b{display:block;font-size:1.9rem;line-height:1.1}
+.tile span{color:var(--mut);font-size:.7rem;text-transform:uppercase;letter-spacing:.07em;font-weight:700}
+.tile.run b{color:var(--ac)}.tile.skip b{color:var(--ok)}.tile.dev b{color:var(--bad)}.tile.none b{color:var(--mut)}
+</style>
+"""
+
+
+def brand() -> str:
+    return ('<div class="brand"><div class="logo">🚀</div><h1>TPM Data Migration</h1>'
+            '<p>SQL Server to PostgreSQL. Sign in to continue.</p></div>')
+
+
+def topbar(role : str , info : dict | None = None) -> str:
+    """The one bar at the top of the connect and main screens: name, who is signed in, and the two databases."""
+    info = info or {}
+    where = ""
+    if info.get("source") or info.get("target"):
+        where = (f'<div class="where"><span>SQL Server: {escape(info.get("source", "?"))}</span>'
+                 f'<span>➜</span><span>PostgreSQL: {escape(info.get("target", "?"))}</span></div>')
+    return (f'<div class="topbar"><div class="name">🚀 TPM Data Migration</div>'
+            f'<div class="who">{escape(role)}</div>{where}</div>')
+
+
+def tiles(to_run : int , skipped : int , attention : int) -> str:
+    """Three numbers the engineer reads first: what will run, what is skipped, what needs a developer."""
+    def tile(kind, number, label):
+        return f'<div class="tile {kind}"><b>{number}</b><span>{escape(label)}</span></div>'
+    return ('<div class="tiles">' + tile("run" if to_run else "none", to_run, "to migrate")
+            + tile("skip", skipped, "skipped (nothing to do)")
+            + tile("dev" if attention else "none", attention, "need a developer") + '</div>')

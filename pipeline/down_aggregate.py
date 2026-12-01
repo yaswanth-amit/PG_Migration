@@ -120,8 +120,23 @@ class DownAggregate:
         date_col = config["date_column"]
         return sql + f" WHERE a.[{date_col}] >= ? AND a.[{date_col}] < ?"
 
+    @staticmethod
+    def fit_to_source(config : dict , down_columns : set[str] , production_columns : set[str] | None) -> dict:
+        """A copy of the config for the databases it meets. An older source may lack a key column (HeatCode) or a
+        column of a new row (ShiftStart, ShiftEnd) in the down table or in the production table. A key column that
+        is missing on EITHER side leaves the key (both sides then agree on the same key); a missing extra-row
+        column is left out. Names are compared in lower case; production_columns=None means 'not known'."""
+        def has_production(name : str) -> bool:
+            return production_columns is None or name.lower() in production_columns
+        key = {p: d for p, d in config["key"].items() if d.lower() in down_columns and has_production(p)}
+        extra = {p: d for p, d in (config.get("extra_row_columns") or {}).items() if d.lower() in down_columns}
+        if key == config["key"] and extra == (config.get("extra_row_columns") or {}):
+            return config
+        return {**config, "key": key, "extra_row_columns": extra}
+
     @classmethod
-    def load(cls , conn , config : dict , start : datetime | None , end : datetime | None):
+    def load(cls , conn , config : dict , start : datetime | None , end : datetime | None ,
+             production_columns : set[str] | None = None):
         """Read the down rows of one window (dDate >= start AND dDate < end) and sum them. A window with no
         bounds (the NULL window) has no production rows to attach to, so it is empty."""
         if start is None or end is None:
@@ -131,6 +146,7 @@ class DownAggregate:
         try:
             cursor.execute("SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(?)", f"{schema}.{config['source_table']}")
             have = {r[0].lower() for r in cursor.fetchall()}
+            config = cls.fit_to_source(config, have, production_columns)
             cursor.execute(cls.build_select_sql(config, have), start, end)
             rows = cursor.fetchall()
             names = [d[0] for d in cursor.description]

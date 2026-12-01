@@ -13,7 +13,8 @@ import time
 from pathlib import Path
 
 DONE = ("completed", "completed_with_exceptions")
-FINISHED = DONE + ("failed", "blocked", "cancelled")
+NOT_IN_SOURCE = "not_in_source"      # the source database has no such table (an older design): nothing to migrate
+FINISHED = DONE + (NOT_IN_SOURCE, "failed", "blocked", "cancelled")
 
 
 class ProgressReporter:
