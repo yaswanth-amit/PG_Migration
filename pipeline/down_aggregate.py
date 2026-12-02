@@ -31,6 +31,7 @@ DOWN_COLUMNS = [
 FLAG_COLUMNS = ["ML_Flag", "PE_Flag", "prodeffy", "ThresholdfromCO"]
 VALUE_COLUMNS = ["DownTime", "PDT", "Threshold"]
 KEY_NAME = "__down_key"
+DOWN_ONLY = "__down_only"       # marker column of the rows made by leftover(): a mapping rule may fill from a master on these rows only
 NULL_TEXT = "\x00null"          # a NULL part of a key must equal another NULL part, so it becomes a text
 
 
@@ -211,6 +212,6 @@ class DownAggregate:
             else:
                 out[name] = pl.lit(None)
         frame = rest.select([expr.alias(name) for name, expr in out.items()] +
-                            [pl.col(c) for c in DOWN_COLUMNS if c not in out])
+                            [pl.col(c) for c in DOWN_COLUMNS if c not in out]).with_columns(pl.lit(True).alias(DOWN_ONLY))
         self.extra_rows = frame.height
         return frame

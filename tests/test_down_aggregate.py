@@ -96,6 +96,19 @@ def test_keys_with_down_rows_only_become_new_rows_with_zero_production():
     assert row["net_downtime"] == 11 and row["management_loss"] == 5
 
 
+def test_a_down_only_row_has_zero_measures_and_is_marked():
+    """Owner decision 2026-12-02: the measures of a row without production are 0, not NULL."""
+    sums = agg(down(DownTime=60, MachineID="M2"))
+    sums.apply(production(MachineID="M1"))
+    row = sums.leftover(extract.collect_source_columns(M)).row(0, named=True)
+    for name in ("MaxMachiningTime", "MinMachiningTime", "MaxLoadUnloadTime", "MinLoadUnloadTime", "KWH",
+                 "SpindleRunTime", "EnergyConsumption", "Repeat_Cycles", "Dummy_Cycles"):
+        assert row[name] == 0, name
+    assert row["__down_only"] is True
+    assert row["SubOperation"] is None and row["mchrrate"] is None      # these two come from the masters (transform)
+    assert "__down_only" not in sums.apply(production(MachineID="M2")).columns   # a production chunk is never marked
+
+
 def test_a_down_key_without_a_machine_is_not_made_a_row():
     sums = agg(down(MachineID=None, DownTime=3))
     assert sums.leftover(extract.collect_source_columns(M)).height == 0

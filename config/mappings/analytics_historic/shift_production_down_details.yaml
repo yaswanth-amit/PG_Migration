@@ -19,7 +19,22 @@ target:
   table: shift_production_down_details
   primary_key: [id, production_date]            # id has a default sequence; the table is a TimescaleDB hypertable on production_date
   unique: [[production_date, shift_name, plant_iot_id, group_iot_id, machine_iot_id, component_iot_id, operation_number, operator_iot_id, work_order_number, heat_code]]
-  dedupe: [[production_date, shift_name, plant_iot_id, group_iot_id, machine_iot_id, component_iot_id, operation_number, operator_iot_id, work_order_number, heat_code]]   # unique index uq_shift_production_down_details_key: first row of a key stays, the rest are listed as duplicate_key
+  # Repeats of the key are MERGED, not dropped (pipeline/merge_duplicates.py, mode add). The old SQL aggregation left 9,710 keys
+  # with 2-3 partial rows; the live Postgres loader adds such rows (ON CONFLICT DO UPDATE ... = old + new). A NULL part of the
+  # key (an unmatched group) counts as equal to another NULL, so those repeats merge too (they used to slip past the unique index).
+  merge:
+    mode: add
+    key: [production_date, shift_name, plant_iot_id, group_iot_id, machine_iot_id, component_iot_id, operation_number, operator_iot_id, work_order_number, heat_code]
+    sum: [production_quantity, accepted_parts_quantity, rework_performed_count, marked_for_rework_count, repeat_cycles, dummy_cycles,
+          total_actual_cycle_time, total_actual_load_unload_time, actual_machining_time_type12, actual_load_unload_time_type12,
+          cn, production_planned_downtime]
+    max: [max_machining_time, max_load_unload_time]
+    min: [min_machining_time, min_load_unload_time]          # 0 and NULL ignored
+    first: [net_downtime, management_loss, operator_loss, total_minor_downtime, down_planned_downtime,
+            management_loss_planned_downtime, operator_loss_planned_downtime, count_planned_downtime]   # already the total of the KEY on every copy: never added
+    agree: [standard_machining_time, standard_load_unload_time, finished_operation_flag, sub_operation_number, price,
+            machine_owner, is_critical_machine, machine_hour_rate]   # master-derived: copies must agree, else 'merge_conflict' (first row loaded, the rest listed)
+    # every other column (energy, incentive_time, updated_by/at, shift times): the newest non-NULL value
 
 depends_on: [plant_information, plant_groups, machine_information, component_information, component_operation_pricing, employee_information, shift_details]
 
@@ -46,9 +61,19 @@ down_aggregate:
   extra_row_columns:                 # filled on a new row from the down rows
     ShiftStart: ShiftStart
     ShiftEnd: ShiftEnd
-  extra_row_values:                  # constants of a new row
+  extra_row_values:                  # constants of a new row (a key with down rows but no production row)
     UpdatedBy: migration
     UpdatedTS: now
+    # no production happened on such a row, so the measures are 0, not NULL (owner decision 2026-12-02: coalesce(column, 0))
+    MaxMachiningTime: 0
+    MinMachiningTime: 0
+    MaxLoadUnloadTime: 0
+    MinLoadUnloadTime: 0
+    KWH: 0
+    SpindleRunTime: 0
+    EnergyConsumption: 0
+    Repeat_Cycles: 0
+    Dummy_Cycles: 0
 
 batching:
   strategy: date_window
@@ -120,14 +145,17 @@ columns:
   - {dst: energy_consumption,  src: EnergyConsumption, rule: cast, to: "numeric(18,5)"}
 
   # --- master data copied into the row ---
-  - {dst: standard_machining_time,   src: CO_StdMachiningTime, rule: cast, to: "numeric(18,5)"}
-  - {dst: standard_load_unload_time, src: CO_StdLoadUnload,    rule: cast, to: "numeric(18,5)"}
+  # A down-only row (no production row, so no source value) takes the standard times from the operation's COP row, the way the live
+  # staging step computes them (std_machiningtime = cop.machining_time; std_loadunload = cop.cycle_time - cop.machining_time).
+  # Do NOT use cop.load_unload for the load/unload time: it holds a different value (2000 on the rows checked). Owner decision 2026-12-02.
+  - {dst: standard_machining_time,   src: CO_StdMachiningTime, rule: cast, to: "numeric(18,5)", fill_from: {table: component_operation_pricing, match: {iot_id: "@operation_iot_id"}, return: machining_time}}
+  - {dst: standard_load_unload_time, src: CO_StdLoadUnload,    rule: cast, to: "numeric(18,5)", fill_from: {table: component_operation_pricing, match: {iot_id: "@operation_iot_id"}, return: cycle_time, minus: machining_time}}
   - {dst: finished_operation_flag,   src: FinishedOperation,   rule: bool}   # int -> boolean; 0 = false
-  - {dst: sub_operation_number,      src: SubOperation,        rule: copy}   # int -> integer
+  - {dst: sub_operation_number,      src: SubOperation,        rule: copy, fill_from: {table: component_operation_pricing, match: {iot_id: "@operation_iot_id"}, return: sub_operations}}   # int -> integer; a down-only row has no source value: it comes from the operation's COP row (owner decision 2026-12-02)
   - {dst: price,                     src: Price,               rule: cast, to: "numeric(18,5)"}
   - {dst: machine_owner,             src: MachinewiseOwner,    rule: copy}
   - {dst: is_critical_machine,       src: CriticalMachineEnabled, rule: bool}   # bit -> boolean
-  - {dst: machine_hour_rate,         src: mchrrate,            rule: cast, to: "numeric(18,5)"}
+  - {dst: machine_hour_rate,         src: mchrrate,            rule: cast, to: "numeric(18,5)", fill_from: {table: machine_information, match: {iot_id: "@machine_iot_id"}, return: machine_hour_rate}}   # a down-only row: from the machine master (owner decision 2026-12-02)
   - {dst: incentive_time,            src: IncentiveTime,       rule: cast, to: "numeric(18,5)"}
   - {dst: updated_by,                src: UpdatedBy,           rule: copy}
   - {dst: updated_at,                src: UpdatedTS,           rule: copy}

@@ -20,6 +20,7 @@ from pipeline.down_aggregate import DownAggregate
 from pipeline import tracking
 from pipeline.log_setup import get_logger, log_context, setup_logging
 from pipeline.lookups import LookupCache
+from pipeline.merge_duplicates import merge_config, merge_rows
 from pipeline.mapping_config import MappingSet, TableMapping, table_dependencies
 from pipeline.planner import plan_run, validate_selection
 from pipeline.progress import NOT_IN_SOURCE, NULL_PROGRESS
@@ -166,6 +167,11 @@ def _results(batches , m : TableMapping , ctx : TransformContext , counters : di
     The generator is pulled by the loader, so the stage reported here is the real one:
     extract (fetching a batch) -> transform -> load (the loader writes it while we are suspended)."""
     seen = SeenKeys(m, ctx)
+    merge = merge_config(m)
+    if merge:                                    # a column the source lacks (filled by the target's default) is not part of the key
+        merge = {**merge, "key": [k for k in merge["key"] if k not in ctx.default_filled]}
+    held : list[TransformResult] = []            # a table with target.merge: repeats of a key can sit in different chunks
+    counters.setdefault("merged", 0)
     try:
         iterator = iter(batches)
         while True:
@@ -181,21 +187,37 @@ def _results(batches , m : TableMapping , ctx : TransformContext , counters : di
                 exception_frames.append(result.exceptions)
             if on_batch is not None:
                 on_batch()
+            if merge:
+                held.append(result)              # merged once, when the whole load has been read
+                continue
             progress.table_stage(m.name, "load")
             yield result
+        if merge and held:
+            progress.table_stage(m.name, "transform")
+            outcome = merge_rows(pl.concat([h.rows for h in held], how="vertical_relaxed"), merge)
+            counters["merged"] += outcome.merged
+            if outcome.exceptions.height:
+                exception_frames.append(outcome.exceptions)
+            progress.table_stage(m.name, "load")
+            yield TransformResult(rows=outcome.rows,
+                                  exceptions=pl.concat([h.exceptions for h in held] + [outcome.exceptions]))
     finally:
         close = getattr(batches, "close", None)
         if close is not None:
             close()
 
 
-def _check_nothing_vanished(m : TableMapping , read : int , loaded : int , exceptions : int , where : str) -> None:
-    """A row may only be missing from the target when it is listed as an exception."""
+def _check_nothing_vanished(m : TableMapping , read : int , loaded : int , exceptions : int , where : str ,
+                            merged : int = 0) -> None:
+    """A row may only be missing from the target when it is listed as an exception, or was merged into another row
+    of the same key (target.merge: its values are inside that row)."""
     if (m.raw.get("source") or {}).get("group_by"):
         return                                   # a grouped table has fewer rows than its source by design
     if loaded > read:
         raise ValueError(f"{where}: loaded {loaded} rows but only read {read}.")
-    if read != loaded and exceptions == 0:
+    if read - merged != loaded and exceptions == 0:
+        if merged:
+            raise ValueError(f"{where}: {read} rows read, {merged} merged, but {loaded} loaded and none is listed as an exception.")
         raise ValueError(f"{where}: {read - loaded} rows were read but not loaded and none is listed as an exception.")
 
 
@@ -368,7 +390,10 @@ def _run_plain_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker
                                     rehearse=True, manage_transaction=False)
 
     progress.table_stage(m.name, "record")
-    _check_nothing_vanished(m, counters["read"], summary.rows_loaded, summary.rows_with_exceptions, m.name)
+    _check_nothing_vanished(m, counters["read"], summary.rows_loaded, summary.rows_with_exceptions, m.name,
+                            counters.get("merged", 0))
+    if counters.get("merged"):
+        log.info("%d rows were merged into another row of the same key", counters["merged"])
 
     outcome.rows_read, outcome.rows_loaded = counters["read"], summary.rows_loaded
     outcome.rows_excepted = summary.rows_with_exceptions
@@ -579,7 +604,7 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
                 if counters["read"] != rows_expected:
                     raise ValueError(f"window {number}: read {counters['read']} rows but the source counts {rows_expected}.")
                 _check_nothing_vanished(m, counters["read"], summary.rows_loaded,
-                                        summary.rows_with_exceptions, f"window {number}")
+                                        summary.rows_with_exceptions, f"window {number}", counters.get("merged", 0))
             except Exception as e:                 # noqa: BLE001 - record which window failed, then stop the table
                 tracker.fail_window(run_id, m.name, number, safe_error(e))
                 log.error("window %s failed: %s", window_label, safe_error(e))

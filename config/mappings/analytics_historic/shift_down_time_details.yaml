@@ -19,7 +19,13 @@ target:
   table: shift_down_time_details
   primary_key: [id]                             # id has a default sequence; the table is a TimescaleDB hypertable on down_date
   unique: [[down_date, shift_id, plant_iot_id, group_iot_id, machine_iot_id, component_iot_id, operation_number, operator_iot_id, work_order_number, heat_code, start_time]]
-  dedupe: [[down_date, shift_id, plant_iot_id, group_iot_id, machine_iot_id, component_iot_id, operation_number, operator_iot_id, work_order_number, heat_code, start_time]]   # unique index uq_shift_down_time_details_key: first row of a key stays, the rest are listed as duplicate_key
+  # A repeat of the key is the same down event (pipeline/merge_duplicates.py, mode replace): exact copies collapse into one
+  # row; copies that differ keep the NEWEST (the later source ID), as the live loader's ON CONFLICT DO UPDATE replaces; the
+  # older differing rows are listed as 'duplicate_replaced'. A NULL part of the key counts as equal to another NULL.
+  merge:
+    mode: replace
+    ignore: [updated_by, updated_at]     # audit columns: copies that differ only here are exact copies
+    key: [down_date, shift_id, plant_iot_id, group_iot_id, machine_iot_id, component_iot_id, operation_number, operator_iot_id, work_order_number, heat_code, start_time]
 
 depends_on: [plant_information, plant_groups, machine_information, component_information, component_operation_pricing, employee_information, shift_details, down_code_information]
 

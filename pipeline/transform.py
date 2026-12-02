@@ -7,6 +7,7 @@ import polars as pl
 from pipeline.mapping_config import TableMapping, ColumnRule
 from pipeline.target_schema import TargetColumn, polars_dtype, DEFAULT_LITERAL, DEFAULT_NOW
 from pipeline.lookups import LookupUse
+from pipeline.down_aggregate import DOWN_ONLY
 
 # While a batch is being built, every target column lives under this prefix. That keeps target
 # names from clashing with source names (for example the target 'status' and the source 'status').
@@ -299,6 +300,32 @@ def _apply_lookup(work : pl.DataFrame , col : ColumnRule , ctx : TransformContex
     return joined
 
 
+def _fill_from_master(work : pl.DataFrame , col : ColumnRule , ctx : TransformContext , m : TableMapping) -> pl.DataFrame:
+    """fill_from: {table, match, return} on a column. On a DOWN-ONLY row (a key with down rows but no production row, made by
+    DownAggregate.leftover; marker column __down_only) a NULL value is taken from that master table. Rows read from the source
+    are never changed. The master is matched on a target column already resolved earlier in the file ('@operation_iot_id')."""
+    if DOWN_ONLY not in work.columns:
+        return work
+    spec = dict(col.params["fill_from"])
+    minus = spec.pop("minus", None)           # minus: <column of the same master> -> the value is  return - minus  (NULL if either is NULL)
+    helper, helper_minus = col.dst + "__fill", col.dst + "__fill_minus"
+    work = _apply_lookup(work, ColumnRule(dst=helper, src=None, rule="lookup", params={**spec, "report_miss": False}), ctx, m)
+    filled = pl.col(T + helper)
+    drop = [T + helper]
+    if minus:
+        work = _apply_lookup(work, ColumnRule(dst=helper_minus, src=None, rule="lookup",
+                                              params={**spec, "return": minus, "report_miss": False}), ctx, m)
+        filled = filled - pl.col(T + helper_minus)
+        drop.append(T + helper_minus)
+    current = pl.col(T + col.dst)
+    dtype = work.schema[T + col.dst]
+    if dtype == pl.Null:                                   # a down-only batch: the source value was NULL everywhere
+        value = pl.when(pl.col(DOWN_ONLY)).then(filled).otherwise(None)
+    else:
+        value = pl.when(pl.col(DOWN_ONLY) & current.is_null()).then(filled.cast(dtype, strict=False)).otherwise(current)
+    return work.with_columns(value.alias(T + col.dst)).drop(drop)
+
+
 # ----------------------------------------------------------------------------- grouping
 
 def _group_table(df : pl.DataFrame , m : TableMapping) -> pl.DataFrame:
@@ -342,9 +369,12 @@ def duplicate_key_sets(m : TableMapping , extra : list[list[str]] | None = None 
     key_sets.extend(list(k) for k in (target_sec.get("unique") or []))
     key_sets.extend(list(k) for k in (target_sec.get("dedupe") or []))
     key_sets.extend(list(k) for k in (extra or []))          # the target table's own unique keys
+    merging = {k for k in ((target_sec.get("merge") or {}).get("key") or []) if k not in default_filled}   # repeats of this key are MERGED (pipeline/merge_duplicates.py), not dropped
     unique : list[list[str]] = []
     for keys in key_sets:                                    # each key set once
         keys = [k for k in keys if k not in default_filled]  # a constant default is the same in every row: it is not part of the key
+        if merging and set(keys) == merging:
+            continue
         if keys and keys not in unique:
             unique.append(keys)
     return unique
@@ -397,6 +427,8 @@ def transform_batch(df : pl.DataFrame , m : TableMapping , ctx : TransformContex
             base = builder(col, ctx, source_schema)
             expr = _apply_null_as(_apply_when(base, col), col, ctx)
             work = work.with_columns(expr.alias(T + col.dst))
+            if "fill_from" in col.params:
+                work = _fill_from_master(work, col, ctx, m)
 
             # A cast that turned a real value into NULL did not fit the target type.
             if col.rule == "cast" and "when" not in col.params:

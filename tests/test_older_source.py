@@ -32,22 +32,21 @@ def test_a_key_column_missing_from_the_production_table_leaves_the_key_too():
 
 def test_a_column_the_target_fills_with_a_constant_default_does_not_count_in_the_duplicate_check():
     m = MS.tables["shift_down_time_details"]
-    full = duplicate_key_sets(m)
-    cut = duplicate_key_sets(m, None, frozenset({"heat_code"}))
-    assert any("heat_code" in k for k in full) and not any("heat_code" in k for k in cut)
-    assert [k for k in cut if "start_time" in k]                                    # the rest of the key stays
+    key = m.raw["target"]["merge"]["key"]                                           # the target's unique index has the same columns
+    assert "heat_code" in key
+    # the key is merged, not dropped: it leaves the duplicate check, with or without the defaulted column
+    assert duplicate_key_sets(m, [key]) == [["id"]]
+    assert duplicate_key_sets(m, [[k for k in key if k != "heat_code"]], frozenset({"heat_code"})) == [["id"]]
 
 
-def test_two_rows_that_differ_only_in_a_defaulted_column_are_a_duplicate_not_a_database_error():
+def test_two_rows_that_differ_only_in_a_defaulted_column_are_one_event_not_a_database_error():
+    """The older source has no HeatCode: the column is the target's constant default in every row, so it leaves the key
+    and two rows that agree on the rest are merged (exact copies collapse) instead of reaching the unique index."""
+    from pipeline.merge_duplicates import merge_rows
     m = MS.tables["shift_down_time_details"]
-    ctx = TransformContext(load_time=datetime(2026, 1, 1), target_schema={}, default_filled=frozenset({"heat_code"}))
-    seen = runner.SeenKeys(m, ctx)
-    keys = [k for k in duplicate_key_sets(m, None, ctx.default_filled) if "start_time" in k][0]
-    rows = pl.DataFrame({k: [1, 1] for k in keys})                                  # the same key twice
-    empty = pl.DataFrame(schema={"reason": pl.String, "column": pl.String, "key": pl.String})
-    out = seen.filter(TransformResult(rows=rows.head(1), exceptions=empty))
-    again = seen.filter(TransformResult(rows=rows.tail(1), exceptions=empty))
-    assert out.rows.height == 1 and again.rows.height == 0 and again.exceptions.height >= 1
+    cfg = {**m.raw["target"]["merge"], "key": [k for k in m.raw["target"]["merge"]["key"] if k != "heat_code"]}
+    rows = pl.DataFrame({k: [1, 1] for k in cfg["key"]})                            # the same key twice
+    assert merge_rows(rows, cfg).rows.height == 1
 
 
 def test_a_row_that_starts_after_it_ends_is_an_exception_and_the_others_load():

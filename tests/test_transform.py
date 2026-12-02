@@ -71,6 +71,69 @@ def test_float_to_numeric_uses_the_decimal_text():
     assert r.rows["p"].to_list() == [Decimal("0.10000"), Decimal("2.50000"), None]
 
 
+def _fill_table():
+    fill_sub = {"table": "component_operation_pricing", "match": {"iot_id": "@operation_iot_id"}, "return": "sub_operations"}
+    fill_rate = {"table": "machine_information", "match": {"iot_id": "@machine_iot_id"}, "return": "machine_hour_rate"}
+    m = table([rule("machine_iot_id", "m", "copy"), rule("operation_iot_id", "o", "copy"),
+               rule("sub", "s", "copy", fill_from=fill_sub),
+               rule("rate", "r", "cast", to="numeric(18,5)", fill_from=fill_rate)])
+    schema = {"machine_iot_id": col("machine_iot_id", "integer"), "operation_iot_id": col("operation_iot_id", "integer"),
+              "sub": col("sub", "integer"), "rate": col("rate", "numeric(18,5)")}
+    frames = {LookupUse("component_operation_pricing", ("iot_id",), "sub_operations"):
+                  pl.DataFrame({"iot_id": [100, 200], "sub_operations": pl.Series([2, 3], dtype=pl.Int32)}),
+              LookupUse("machine_information", ("iot_id",), "machine_hour_rate"):
+                  pl.DataFrame({"iot_id": [1, 2], "machine_hour_rate": [Decimal("450.50000"), Decimal("600.00000")]})}
+    return m, ctx(schema, FakeLookups(frames))
+
+
+def test_fill_from_minus_gives_cycle_time_minus_machining_time_on_down_only_rows():
+    """Standard load/unload = COP cycle_time - machining_time (the live staging formula), NOT the COP load_unload column."""
+    fill = {"table": "component_operation_pricing", "match": {"iot_id": "@operation_iot_id"}, "return": "cycle_time", "minus": "machining_time"}
+    m = table([rule("operation_iot_id", "o", "copy"), rule("slu", "v", "cast", to="numeric(18,5)", fill_from=fill)])
+    frames = {LookupUse("component_operation_pricing", ("iot_id",), "cycle_time"):
+                  pl.DataFrame({"iot_id": [1, 2, 3], "cycle_time": [Decimal("330"), Decimal("430"), None]}),
+              LookupUse("component_operation_pricing", ("iot_id",), "machining_time"):
+                  pl.DataFrame({"iot_id": [1, 2, 3], "machining_time": [Decimal("270"), Decimal("350"), Decimal("10")]})}
+    c = ctx({"operation_iot_id": col("operation_iot_id", "integer"), "slu": col("slu", "numeric(18,5)")}, FakeLookups(frames))
+    df = pl.DataFrame({"o": [1, 2, 3, 1], "v": pl.Series([None, None, None, 9.0], dtype=pl.Float64),
+                       "__down_only": [True, True, True, False]})
+    assert run(df, m, c).rows["slu"].to_list() == [Decimal("60.00000"), Decimal("80.00000"), None, Decimal("9.00000")]
+
+
+def test_fill_from_takes_a_null_from_the_master_on_down_only_rows_only():
+    m, c = _fill_table()
+    df = pl.DataFrame({"m": [1, 2, 1], "o": [100, 200, 100], "s": pl.Series([None, None, 9], dtype=pl.Int64),
+                       "r": pl.Series([None, None, 7.0], dtype=pl.Float64), "__down_only": [True, True, False]})
+    r = run(df, m, c)
+    assert r.rows["sub"].to_list() == [2, 3, 9]                        # the row from the source keeps its value (9)
+    assert r.rows["rate"].to_list() == [Decimal("450.50000"), Decimal("600.00000"), Decimal("7.00000")]
+
+
+def test_fill_from_does_not_change_a_down_only_row_that_has_a_value_and_ignores_rows_with_no_marker():
+    m, c = _fill_table()
+    marked = pl.DataFrame({"m": [1], "o": [100], "s": pl.Series([5], dtype=pl.Int64), "r": [8.0], "__down_only": [True]})
+    assert run(marked, m, c).rows["sub"].to_list() == [5]
+    plain = pl.DataFrame({"m": [1], "o": [100], "s": pl.Series([None], dtype=pl.Int64), "r": pl.Series([None], dtype=pl.Float64)})
+    r = run(plain, m, c)
+    assert r.rows["sub"].to_list() == [None] and r.rows["rate"].to_list() == [None]   # a source row is never filled
+
+
+def test_fill_from_on_a_batch_of_down_only_rows_whose_source_columns_are_all_null():
+    m, c = _fill_table()
+    df = pl.DataFrame({"m": [2], "o": [200], "s": pl.Series([None], dtype=pl.Null), "r": pl.Series([None], dtype=pl.Null),
+                       "__down_only": [True]})
+    r = run(df, m, c)
+    assert r.rows["sub"].to_list() == [3] and r.rows["rate"].to_list() == [Decimal("600.00000")]
+
+
+def test_a_down_only_row_whose_master_has_no_value_stays_null():
+    m, c = _fill_table()
+    df = pl.DataFrame({"m": [9], "o": [999], "s": pl.Series([None], dtype=pl.Int64), "r": pl.Series([None], dtype=pl.Float64),
+                       "__down_only": [True]})
+    r = run(df, m, c)
+    assert r.rows["sub"].to_list() == [None] and r.rows["rate"].to_list() == [None]
+
+
 def test_value_too_big_for_numeric_is_reported_not_truncated():
     df = pl.DataFrame({"k": [1, 2], "f": [1.5, 123456.5]})
     m = table([rule("p", "f", "cast", to="numeric(10,5)")], raw={"source": {"natural_key": ["k"]}})
