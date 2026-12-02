@@ -29,11 +29,18 @@ DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
 
 
 # ----------------------------------------------------------------------------- form values
+def driver_rank(name : str) -> tuple[bool, int]:
+    """Sort key, best first with reverse=True: 'ODBC Driver 18 for SQL Server' before 17, and the old Windows driver
+    called just 'SQL Server' last (it has no modern TLS and ignores TrustServerCertificate)."""
+    digits = "".join(ch if ch.isdigit() else " " for ch in name).split()
+    return (name.startswith("ODBC Driver"), int(digits[0]) if digits else 0)
+
+
 def sql_drivers() -> list[str]:
-    """SQL Server ODBC drivers installed on this PC, newest first. Empty if none or pyodbc is unusable."""
+    """SQL Server ODBC drivers installed on this PC, best first. Empty if none or pyodbc is unusable."""
     try:
         import pyodbc
-        return sorted((d for d in pyodbc.drivers() if "SQL Server" in d), reverse=True)
+        return sorted((d for d in pyodbc.drivers() if "SQL Server" in d), key=driver_rank, reverse=True)
     except Exception:                                   # noqa: BLE001 - the form falls back to a typed name
         return []
 

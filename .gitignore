@@ -1,6 +1,7 @@
 # Secrets: never commit. Passwords live in .env or in environment variables.
 .env
 .env.*
+!.env.example
 *.pem
 *.pfx
 *.key

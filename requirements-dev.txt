@@ -1,0 +1,3 @@
+# For developers only: the tests.   pip install -r requirements-dev.txt   then   python -m pytest tests
+-r requirements.txt
+pytest>=8

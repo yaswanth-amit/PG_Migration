@@ -1,11 +1,30 @@
 # TPM migration: SQL Server → PostgreSQL
 
-Copies the 25 `master_data` tables and `production_core.autodata` from SQL Server (`TPM_PGSQL`) to PostgreSQL.
-One YAML file per table (`config/mappings/`) says where each target column comes from.
-It is a plain copy with column mapping and lookups. No business changes.
+**Version 1.0.0.** Copies the 31 mapped tables from SQL Server to PostgreSQL: the `master_data` tables, `production_core.autodata`
+and the shift tables of `analytics_historic`. One YAML file per table (`config/mappings/`) says where each target column comes from.
+It is a plain copy with column mapping and lookups, plus a merge of repeated keys in the two shift tables (section 5).
 
 > Anything that changes a production system needs testing and your normal change-control review first.
 > Always run a rehearsal (the default) before a real migration.
+
+## Quick start
+
+0. *(first time only)* keep this folder on a **short path** such as `C:\PG_migration`; Windows stops at 260 characters and the packages have long file names.
+1. **Double-click `start_migration.bat`.** The first time it creates the folder `venv`, installs the packages (needs internet once),
+   asks you to set the sign-in passwords, and opens the page in your browser. Later starts skip what is done.
+2. **Sign in** with your role (Developer or Field Engineer) and its password.
+3. **Connect:** type the SQL Server and PostgreSQL logins and press *Test connection*. The logins stay in memory and are never saved.
+4. **Migrate:** pick the tables and press Start. The default is a **rehearsal**: everything runs and is rolled back, so you see the
+   result without keeping any data. A real run needs the normal change-control approval, an empty target, and the target database name typed in.
+
+| Command | What it does |
+|---|---|
+| `start_migration.bat` | set up if needed, then open the page |
+| `start_migration.bat passwords` | change the sign-in passwords |
+| `start_migration.bat check` | only check Python, packages and the SQL Server ODBC driver |
+
+Needs: Windows, Python 3.11 or newer, and the Microsoft ODBC Driver 17 or 18 for SQL Server (the page warns if it is missing).
+No internet on the PC? Put the package files in a folder `wheels` next to the batch file and it installs from there.
 
 *Diagrams are Mermaid. They show on GitHub and in the VS Code markdown preview.*
 
@@ -153,7 +172,7 @@ flowchart LR
         direction TB
         P1["target must be empty"] --> P2["COPY all chunks"] --> P3["record the result"] --> P4(["COMMIT"])
     end
-    subgraph W["autodata: one transaction per window"]
+    subgraph W["autodata and the shift tables: one transaction per window"]
         direction TB
         W1["delete this window's rows"] --> W2["COPY the window"] --> W3["record the window"] --> W4(["COMMIT"])
     end
@@ -179,7 +198,79 @@ In a rehearsal the insert is rolled back with everything else.
 
 ---
 
-## 5. Run it
+## 5. The aggregation tables (`analytics_historic`)
+
+The shift tables are the totals that the old SQL system built from `autodata` (the live Postgres service builds them the same way
+with `etl.load_agg_prod_summary_from_autodata`). They are **not recomputed**: the migration copies the SQL Server rows and adds only
+what the target needs. Each is read in windows of 30 days and loaded like `autodata` (one transaction per window, safe to repeat).
+
+| Target table | Source | One row per | Window column |
+|---|---|---|---|
+| `shift_production_down_details` | `ShiftProductionDetails`, plus the down sums of `ShiftDownTimeDetails` (5.1) | date, shift, plant, group, machine, component, operation, operator, work order, heat code | `pDate` |
+| `shift_down_time_details` | `ShiftDownTimeDetails` | the same key + start time | `dDate` |
+| `shift_rejection_details`, `shift_rework_details` | `ShiftRejectionDetails`, `ShiftReworkDetails`, read with a join to their parent production row | the parent's key + the rejection or rework code | the parent's `pDate` |
+
+Names are resolved to ids with lookups on the master tables (plant, group, machine, component, operator, shift, the operation in
+`component_operation_pricing`). A missing shift start or end time is filled from `shift_details`.
+`config.planned_down_times` (planned stops per machine) is a master data table and is migrated with them.
+
+### 5.1 The down columns of the production table
+
+`ShiftProductionDetails` has no down columns. `pipeline/down_aggregate.py` sums the rows of `ShiftDownTimeDetails` that share the
+production key, per window, as the live procedure does:
+
+| Column | Rule |
+|---|---|
+| `net_downtime` | sum of `DownTime` (already without the planned part) |
+| `down_planned_downtime` | sum of `PDT` |
+| `management_loss` | sum of `DownTime`, each capped at its `Threshold` when that is above 0, over `ML_Flag` rows |
+| `management_loss_planned_downtime` | sum of `cap(DownTime + PDT) - cap(DownTime)` over `ML_Flag` rows |
+| `operator_loss`, `operator_loss_planned_downtime` | sum of `DownTime`, sum of `PDT`, over rows with `prodeffy` and not `ThresholdfromCO` |
+| `total_minor_downtime` | sum of `DownTime + PDT` over `PE_Flag` rows |
+
+If the source down table has no `prodeffy` or `ThresholdfromCO` column (newer designs keep them only per down code), they are taken
+from the down code master by `DownID`.
+
+### 5.2 Repeated keys are merged, not dropped
+
+The old system added to a row as data arrived, so one key can have 2 or 3 partial rows, and the target keeps one row per key. The
+merge (`target.merge` in the mapping, `pipeline/merge_duplicates.py`) runs once per window, after all chunks are read. A NULL part
+of a key (for example a group that is not in the master) counts as equal to another NULL; before, those repeats slipped past the
+unique index and were loaded twice.
+
+| Table | Mode | What happens to the copies of a key |
+|---|---|---|
+| `shift_production_down_details` | add | quantities, cycle times, rework counts, `cn` and planned downtime are **added**; max times take the greater, min times the lesser (0 and NULL ignored); the down columns are taken **once** (every copy already holds the key's total); master-derived columns (standard times, finished flag, price, owner, machine hour rate) must **agree**, otherwise the key is not merged: the first row loads and the others are listed as `merge_conflict`; everything else takes the newest non-NULL value |
+| `shift_down_time_details` | replace | a repeat of the key and start time is the same down event: exact copies collapse into one row (the audit columns `updated_at` / `updated_by` are not compared); of copies that differ, the **newest** (later source ID) is kept, as the live loader's `ON CONFLICT DO UPDATE` does, and each older one is listed as `duplicate_replaced` |
+
+### 5.3 Down-only rows
+
+A key with down time but no production row (for example a down logged under an operator who made no parts that shift) becomes a
+row with zero production, because the live table has such rows too. The source has no production row to copy, so:
+* the measures are 0: max and min times, kilowatt hours, spindle run time, energy, repeat and dummy cycles;
+* `sub_operation_number` comes from the operation's COP row, `machine_hour_rate` from `machine_information`;
+* `standard_machining_time` = COP `machining_time`, `standard_load_unload_time` = COP `cycle_time - machining_time`
+  (the live staging formula; the COP column `load_unload` is something else, do not use it);
+* price, finished flag, incentive time, owner and critical flag stay NULL, and `updated_by` is `migration`.
+
+A row read from SQL Server is never filled from a master: its values are copied as they are (`fill_from` in the mapping applies to
+down-only rows only). The live procedure leaves most of these NULL on a down-only row, so a validator comparison will show such rows
+as "only Postgres".
+
+### 5.4 What is not loaded, and the checks
+
+A row is not loaded when a required id has no master: the machine, component, operation (machine + component + operation in COP)
+or operator. It is listed in `reports/` with the reason (`null_in_not_null_column` or `dropped_no_parent`), the column and the key,
+never with values. Master rows must be added first; then the table is loaded again (a table already marked done is skipped).
+
+After every table the run checks: `rows read = rows loaded + merged rows + rows listed as exceptions`. A row may only be missing
+if it is explained. On the test source `TPM_01122026` a real run was compared with SQL Server (`docs/TPM_01122026_merge_run.md`):
+the down-time table equals the source in rows and in down time in all 61 months, and in the production table every measure equals
+the source in total and by month, with all 9,294 merged keys equal to the sum of their copies.
+
+---
+
+## 6. Run it
 
 ```
 python main.py list                                    # tables, sources, targets, dependencies
@@ -191,13 +282,20 @@ streamlit run ui_app.py                                # the same, with a page
 Useful options: `--from/--to` (logical days) · `--days N` (fixed windows instead of months) · `--no-resume` ·
 `--max-windows 0` (all windows).
 
-**Setup:** `pip install polars pyodbc "psycopg[binary]" pyyaml streamlit pandas`. Passwords come from environment variables
-named in `config/connections.yaml`, or a `.env` outside OneDrive (it is in `.gitignore`). Use a dedicated migration login.
-A DBA reviews `sql/migration_schema.sql` first. Tests: `python -m pytest -q`.
+**Setup:** `start_migration.bat` does it (see the Quick start). By hand: `pip install -r requirements.txt`. For the command line,
+passwords come from the environment variables named in `config/connections.yaml`, or from `.env` (in `.gitignore`; `.env.example`
+shows the names). The page's sign-in passwords are stored in `.env` as a hash only. Use a dedicated migration login.
+A DBA reviews `sql/migration_schema.sql` first. Tests: `pip install -r requirements-dev.txt`, then `python -m pytest -q`.
 
 **Rules:** the target tables must be empty before a real run, and source rows must not change during it.
 `autodata_ICD` is not migrated; `is_icd` is derived as in section 3.
 
 **Duplicates:** no unique constraint is added to the target. Rows with the same key (`autodata`: `machine_iot_id` + `st_time`) are
 removed from the data before the insert. The first row stays; the others go to the exceptions report as `duplicate_key`.
+The two shift tables are different: the old system left several partial rows for one key, so repeats are **merged**, not dropped
+(`target.merge` in the mapping, `pipeline/merge_duplicates.py`). `shift_production_down_details` adds the copies (quantities and times
+are summed; copies whose master values disagree are listed as `merge_conflict`). `shift_down_time_details` keeps the newest of
+differing copies (older ones are listed as `duplicate_replaced`). A NULL part of a key counts as equal to another NULL.
+A key that has down time but no production row becomes a row with zero production; its measures are 0, and its standard times,
+sub operation and machine hour rate come from the COP and machine masters.
 **Open items:** production-size timing of the per-window cycle query is not measured yet.
