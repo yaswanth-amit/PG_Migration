@@ -135,7 +135,7 @@ def test_cop_alone_shows_the_dependency_error_and_blocks_the_start_button():
     at.checkbox(key=f"sel_{COP}").check().run()
     text = errors_text(at)
     assert COP in text and "machine_information" in text and "component_information" in text
-    assert button(at, "Start rehearsal").disabled
+    assert button(at, "Start migration").disabled
 
 
 def test_add_required_tables_fixes_the_selection():
@@ -145,18 +145,20 @@ def test_add_required_tables_fixes_the_selection():
     assert not at.error
     for needed in ("machine_information", "component_information", "customer_information"):
         assert at.checkbox(key=f"sel_{needed}").value
-    assert not button(at, "Start rehearsal").disabled
+    # the selection is fine now; a real migration still waits for the typed target name, which is the only blocker left
+    reasons = " ".join(c.value for c in at.caption)
+    assert "Fix the selection errors" not in reasons and "Select at least one table" not in reasons
+    assert "Type the exact target database name." in reasons
 
 
 def test_nothing_selected_cannot_start():
     at = app()
-    assert button(at, "Start rehearsal").disabled
+    assert button(at, "Start migration").disabled
 
 
 def test_a_real_run_needs_the_database_name_and_the_tracking_schema():
     at = app()
     at.checkbox(key="sel_customer_information").check().run()
-    at.radio(key="mode").set_value("Real migration").run()
     assert button(at, "Start migration").disabled                    # nothing typed yet
     at.text_input(key="confirm_target").set_value("wrong_name").run()
     assert button(at, "Start migration").disabled
@@ -169,7 +171,67 @@ def test_autodata_shows_the_window_options():
     assert not [n for n in at.number_input if n.key == "days"]
     at.checkbox(key="sel_autodata").check().run()
     assert any(n.key == "days" and n.value == 0 for n in at.number_input)            # 0 = logical months
-    assert any(n.key == "max_windows" and n.value == 2 for n in at.number_input)      # rehearsal default
+    assert any(n.key == "max_windows_real" and n.value == 0 for n in at.number_input)  # real migration: all windows
+
+
+def test_the_page_has_no_rehearsal_choice_for_now_and_always_starts_a_real_migration():
+    at = app()
+    assert not any(r.key == "mode" for r in at.radio)                       # no Mode choice (owner decision 2026-12-03)
+    at.checkbox(key="sel_customer_information").check().run()
+    assert any(b.label == "Start migration" for b in at.button)
+    assert not any(b.label == "Start rehearsal" for b in at.button)
+
+
+def test_a_real_migration_does_not_inherit_the_rehearsals_two_windows(monkeypatch):
+    """Found in production: Rehearsal first, then Mode = Real migration kept 'first N windows' = 2 (a widget keeps its value
+    under its key), so the real run loaded only 2 windows of autodata and the shift tables. Kept for the day the rehearsal choice
+    comes back (REHEARSAL_ENABLED = True)."""
+    from ui.pages import migrate
+    monkeypatch.setattr(migrate, "REHEARSAL_ENABLED", True)
+    at = app()
+    at.checkbox(key="sel_autodata").check().run()
+    assert any(n.key == "max_windows" and n.value == 2 for n in at.number_input)          # rehearsal: 2
+    at.radio(key="mode").set_value("Real migration").run()
+    real = [n for n in at.number_input if n.key == "max_windows_real"]
+    assert real and real[0].value == 0                                                    # real: all windows
+    assert not any("only the first" in w.value for w in at.warning)
+
+
+def test_a_real_migration_limited_to_some_windows_says_so_on_the_page():
+    at = app()
+    at.checkbox(key="sel_autodata").check().run()
+    at.number_input(key="max_windows_real").set_value(2).run()
+    assert any("only the first 2 window" in w.value for w in at.warning)
+
+
+def test_the_developer_grid_shows_the_live_source_and_target_rows_before_any_run(monkeypatch):
+    """The grid used to show only the rows loaded according to the history, so it was blank before the first run."""
+    from ui import context
+    names = list(context.get_mappings().load_order)
+    counts = {n: {"source": 1_234_567 if n == "autodata" else 7, "target": 0, "missing": n == "shift_rework_details"}
+              for n in names}
+    monkeypatch.setattr(services, "fetch_row_counts", lambda ms, ns, side="both": (
+        {n: {"source": counts[n]["source"], "target": counts[n]["target"], "missing": counts[n]["missing"]} for n in ns}, None))
+    context.source_counts.clear()
+    context.target_counts.clear()
+    at = app()
+    text = [m.value for m in at.markdown]
+    assert "1,234,567" in text                                                   # autodata: the live source count
+    assert "not in source" in text                                               # a table the source does not have
+    assert "In source" in " ".join(text) and "In target" in " ".join(text)
+
+
+def test_without_a_count_the_grid_falls_back_to_the_history_and_says_the_source_is_unknown():
+    from ui.pages import migrate
+
+    class Ctx:
+        counts = None
+    assert migrate._row_counts(Ctx, {"name": "x", "rows_loaded": 5_000}) == ("?", "5,000")
+    assert migrate._row_counts(Ctx, {"name": "x", "rows_loaded": None}) == ("?", "")
+
+    class Ctx2:
+        counts = {"x": {"source": None, "target": 3, "missing": False}}
+    assert migrate._row_counts(Ctx2, {"name": "x", "rows_loaded": None}) == ("?", "3")
 
 
 def test_the_mapping_page_shows_the_columns_of_the_chosen_table():

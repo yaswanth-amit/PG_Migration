@@ -62,7 +62,11 @@ def _rule_trim(col : ColumnRule, ctx : TransformContext, schema : dict) -> pl.Ex
 
 
 def _rule_coalesce(col : ColumnRule, ctx : TransformContext, schema : dict) -> pl.Expr:
-    parts = [pl.col(col.src)]
+    first = pl.col(col.src)
+    if col.params.get("blank_as_null"):            # '' and spaces count as missing, like the live NULLIF(x, '')
+        text = first.cast(pl.String).str.strip_chars()
+        first = pl.when(text == "").then(None).otherwise(first)
+    parts = [first]
     if "fallback_col" in col.params:
         parts.append(pl.col(col.params["fallback_col"]))
     if "fallback" in col.params:

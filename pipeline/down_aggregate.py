@@ -36,11 +36,14 @@ NULL_TEXT = "\x00null"          # a NULL part of a key must equal another NULL p
 
 
 def key_expression(columns : Sequence[str] , zero_text : Sequence[str] = ()) -> pl.Expr:
-    """One text key from several columns. A NULL work order or heat code counts as '0' (the mapping stores '0')."""
+    """One text key from several columns. A NULL or blank work order or heat code counts as '0' (the mapping stores '0')."""
     parts = []
     for name in columns:
         expr = pl.col(name).cast(pl.String)
-        expr = expr.fill_null("0") if name in zero_text else expr.fill_null(NULL_TEXT)
+        if name in zero_text:          # NULL, '' and spaces all count as '0' (the mapping stores '0')
+            expr = pl.when(expr.str.strip_chars() == "").then(None).otherwise(expr).fill_null("0")
+        else:
+            expr = expr.fill_null(NULL_TEXT)
         parts.append(expr)
     return pl.concat_str(parts, separator="\x1f").alias(KEY_NAME)
 

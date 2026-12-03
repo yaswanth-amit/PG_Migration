@@ -104,8 +104,8 @@ columns:
   - {dst: component_id,      src: ComponentID, rule: copy}
   - {dst: operation_number,  src: OperationNo, rule: copy}                 # int -> integer
   - {dst: operator_id,       src: OperatorID,  rule: copy}
-  - {dst: work_order_number, src: WorkOrderNumber, rule: coalesce, fallback: "0"}   # NN in the source; the target default is '0'
-  - {dst: heat_code,         src: HeatCode,        rule: coalesce, fallback: "0"}   # NULL becomes '0', like the live aggregation does
+  - {dst: work_order_number, src: WorkOrderNumber, rule: coalesce, blank_as_null: true, fallback: "0"}   # NN in the source; the target default is '0'
+  - {dst: heat_code,         src: HeatCode,        rule: coalesce, blank_as_null: true, fallback: "0"}   # NULL becomes '0', like the live aggregation does
 
   # --- quantities ---
   - {dst: production_quantity,       src: Prod_Qty,        rule: cast, to: "numeric(18,5)", null_as: zero}   # float -> numeric(18,5), through its decimal text

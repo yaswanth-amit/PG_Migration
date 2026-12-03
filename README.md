@@ -1,11 +1,11 @@
 # TPM migration: SQL Server → PostgreSQL
 
-**Version 1.0.1.** Copies the 31 mapped tables from SQL Server to PostgreSQL: the `master_data` tables, `production_core.autodata`
+**Version 1.0.2.** Copies the 31 mapped tables from SQL Server to PostgreSQL: the `master_data` tables, `production_core.autodata`
 and the shift tables of `analytics_historic`. One YAML file per table (`config/mappings/`) says where each target column comes from.
 It is a plain copy with column mapping and lookups, plus a merge of repeated keys in the two shift tables (section 5).
 
 > Anything that changes a production system needs testing and your normal change-control review first.
-> Always run a rehearsal (the default) before a real migration.
+> Run a rehearsal (the command line default) before a real migration. The page has no rehearsal choice for now.
 
 ## Quick start
 
@@ -14,8 +14,9 @@ It is a plain copy with column mapping and lookups, plus a merge of repeated key
    asks you to set the sign-in passwords, and opens the page in your browser. Later starts skip what is done.
 2. **Sign in** with your role (Developer or Field Engineer) and its password.
 3. **Connect:** type the SQL Server and PostgreSQL logins and press *Test connection*. The logins stay in memory and are never saved.
-4. **Migrate:** pick the tables and press Start. The default is a **rehearsal**: everything runs and is rolled back, so you see the
-   result without keeping any data. A real run needs the normal change-control approval, an empty target, and the target database name typed in.
+4. **Migrate:** pick the tables and press Start. **The page always runs a real migration** (the rehearsal choice is switched off on
+   the page for now), so it needs the normal change-control approval, an empty target, and the target database name typed in.
+   A rehearsal (everything runs and is rolled back) is still available on the command line: `python main.py run` without `--mode real`.
 
 | Command | What it does |
 |---|---|

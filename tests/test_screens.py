@@ -295,15 +295,15 @@ def test_the_live_page_before_any_run(monkeypatch):
 
 
 # ---------------------------------------------------------------- screen 3: main, Developer
-def test_the_developer_main_screen_has_four_pages_the_table_choice_rehearsal_and_window_options(monkeypatch):
+def test_the_developer_main_screen_has_four_pages_the_table_choice_and_window_options(monkeypatch):
     at = main_app(monkeypatch, ROLE_DEV)
     assert at.radio(key="main_page").options == [PAGE_MIGRATE, PAGE_LIVE, PAGE_MAPPING, PAGE_HISTORY]
     assert len([c for c in at.checkbox if c.key and c.key.startswith("sel_")]) == 30
-    assert at.radio(key="mode").options == ["Rehearsal (keeps nothing)", "Real migration"]
-    assert any(b.label == "Start rehearsal" for b in at.button)
+    assert not any(r.key == "mode" for r in at.radio)                         # the rehearsal choice is off for now
+    assert any(b.label == "Start migration" for b in at.button)
     assert not any(n.key == "days" for n in at.number_input)                  # autodata not selected yet
     at.checkbox(key="sel_autodata").check().run()
-    assert any(n.key == "days" for n in at.number_input) and any(n.key == "max_windows" for n in at.number_input)
+    assert any(n.key == "days" for n in at.number_input) and any(n.key == "max_windows_real" for n in at.number_input)
 
 
 def test_the_developer_can_open_mapping_and_history(monkeypatch):

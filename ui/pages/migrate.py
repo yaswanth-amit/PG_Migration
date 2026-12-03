@@ -2,7 +2,7 @@
 on screen without scrolling.
 
 Field Engineer: all tables, decided from the rows really there in both databases; always a real migration.
-Developer: the same, plus the table choice, rehearsal and the window options.
+Developer: the same, plus the table choice and the window options (and the rehearsal, when REHEARSAL_ENABLED is True).
 """
 from datetime import date, datetime
 
@@ -13,6 +13,11 @@ from pipeline.planner import plan_run, validate_selection, with_dependencies
 from ui import components as view
 from ui import context, services
 from ui.pages import PAGE_LIVE
+
+# The rehearsal (run everything, then roll it back) is switched off on the page for now, by decision of 2026-12-03: the page always
+# starts a REAL migration, for the Developer too. Set this to True to bring the Mode choice back. The command line is unchanged:
+# `python main.py run` is still a rehearsal unless --mode real is given.
+REHEARSAL_ENABLED = False
 
 
 # ----------------------------------------------------------------------------- the table choice (developer)
@@ -42,6 +47,18 @@ def _add_required(ctx):
         st.session_state[f"sel_{n}"] = True
 
 
+def _row_counts(ctx, row : dict) -> tuple[str, str]:
+    """What the grid shows for one table: the rows in the source and in the target, counted in the databases themselves
+    (not the migration history, which is empty before the first run). When the databases could not be counted, the target
+    column falls back to the rows loaded according to the history and the source column says it is unknown."""
+    counts = (ctx.counts or {}).get(row["name"])
+    if counts is None:
+        loaded = row["rows_loaded"]
+        return "?", ("" if loaded is None else f"{loaded:,}")
+    source = "not in source" if counts.get("missing") else ("?" if counts.get("source") is None else f"{counts['source']:,}")
+    return source, f"{int(counts.get('target') or 0):,}"
+
+
 def _dev_chooser(ctx) -> list[str]:
     """Developer: tick the tables. Returns the selection errors."""
     st.markdown("#### Choose the tables")
@@ -53,10 +70,10 @@ def _dev_chooser(ctx) -> list[str]:
     b4.button("Add required tables", on_click=_add_required, args=(ctx,),
               help="Also select the tables that your selection depends on and that are not migrated yet.")
 
-    widths = [0.5, 0.5, 3.6, 2.6, 2.4, 1.3]                         # the mapping page shows source -> target
+    widths = [0.5, 0.5, 3.1, 2.3, 2.2, 1.4, 1.4]                    # the mapping page shows source -> target
     with st.container(height=360):                                  # scrolls inside, so the page does not grow
         header = st.columns(widths)
-        for cell, label in zip(header, ["", "#", "Table", "Needs", "Status", "Rows"]):
+        for cell, label in zip(header, ["", "#", "Table", "Needs", "Status", "In source", "In target"]):
             cell.markdown(f"<span style='font-size:.72rem;letter-spacing:.07em;text-transform:uppercase;"
                           f"font-weight:700;color:#64748b'>{label}</span>", unsafe_allow_html=True)
         for row in services.mapping_table_rows(ctx.ms, ctx.status):
@@ -67,8 +84,13 @@ def _dev_chooser(ctx) -> list[str]:
             cells[3].caption(", ".join(row["needs"]) or "—")
             cells[4].markdown(view.pill((ctx.status.get(row["name"]) or {}).get("status") or "not_migrated"),
                               unsafe_allow_html=True)
-            cells[5].write("" if row["rows_loaded"] is None else f"{row['rows_loaded']:,}")
+            source_rows, target_rows = _row_counts(ctx, row)
+            cells[5].write(source_rows)
+            cells[6].write(target_rows)
 
+    st.caption("In source / In target: the rows in the two databases right now (counted again every few minutes; "
+               "\"Check again\" below recounts). A table can load a different number than the source holds: repeated keys are "
+               "merged, rows without a master are held back, and some tables are grouped or add rows.")
     selected = selected_tables(ctx)
     errors = validate_selection(selected, ctx.ms.tables, ctx.completed) if selected else []
     if not selected:
@@ -131,11 +153,11 @@ def _start_card(ctx, selected: set[str], errors: list[str]) -> None:
     ms, names, info = ctx.ms, ctx.names, ctx.info
     with st.container(border=True):
         st.markdown("#### Start")
-        if ctx.dev:
+        if ctx.dev and REHEARSAL_ENABLED:
             mode_label = st.radio("Mode", ["Rehearsal (keeps nothing)", "Real migration"], key="mode", horizontal=True)
             real = mode_label.startswith("Real")
         else:
-            real = True                    # the field screen has no rehearsal: it is always the real migration
+            real = True                    # no rehearsal on the page for now: it is always the real migration
 
         start_dt = end_dt = None
         range_problem = None
@@ -165,8 +187,14 @@ def _start_card(ctx, selected: set[str], errors: list[str]) -> None:
                                                value=0, key="days",
                                                help="0: one batch per logical month, cut at the logical-day start "
                                                     "(recommended). A number: fixed windows of that many days."))
+                    # One key per mode: a widget keeps its value under its key, so a single key made a real migration
+                    # inherit the rehearsal's 2 after the Mode switch, and it loaded only the first 2 windows.
                     max_windows = int(st.number_input("Only the first N windows (0 = all)", min_value=0, max_value=5000,
-                                                      value=0 if real else 2, key="max_windows"))
+                                                      value=0 if real else 2,
+                                                      key="max_windows_real" if real else "max_windows"))
+                    if real and max_windows:
+                        st.warning(f"This real migration will load only the first {max_windows} window(s) of the large "
+                                   "tables. Set it to 0 to migrate everything.")
                     resume = st.checkbox("Resume (skip finished windows)", value=True, key="resume", disabled=not real)
             else:
                 max_windows = 0            # every window

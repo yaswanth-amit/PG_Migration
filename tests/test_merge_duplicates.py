@@ -152,3 +152,11 @@ def test_nothing_vanished_accepts_merged_rows_and_still_rejects_silent_loss():
     except ValueError:
         return
     raise AssertionError("a silent loss must still be refused")
+
+
+def test_blank_work_order_and_heat_code_count_as_zero():
+    from pipeline.transform import _rule_coalesce
+    from pipeline.mapping_config import ColumnRule
+    col = ColumnRule(dst="work_order_number", src="w", rule="coalesce", params={"blank_as_null": True, "fallback": "0"})
+    out = pl.DataFrame({"w": [None, "", "  ", "A1"]}).select(_rule_coalesce(col, None, {}).alias("x"))["x"].to_list()
+    assert out == ["0", "0", "0", "A1"]
