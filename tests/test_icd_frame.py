@@ -105,3 +105,19 @@ def test_random_data_gives_the_same_answer_as_the_sql_rule():
             items.append((rnd.choice(machines), rnd.choice([1, 2, 2]), start, end))
         batch = rows(*items)
         assert flagged(batch, cyc) == reference(batch, cyc)
+
+
+def test_a_polars_build_with_a_64_bit_row_index_gives_the_same_answer(monkeypatch):
+    """Production error: 'failed to vstack column _row: type UInt64 is incompatible with expected type UInt32'. Some polars
+    builds number rows with UInt64; the empty seed used to be a fixed UInt32. Simulate such a build and check both a window
+    with hits and a window without any."""
+    original = pl.DataFrame.with_row_index
+
+    def wide_index(self, name="index", offset=0):
+        return original(self, name, offset).with_columns(pl.col(name).cast(pl.UInt64))
+
+    monkeypatch.setattr(pl.DataFrame, "with_row_index", wide_index)
+    batch = rows(("M1", 1, 0, 10), ("M1", 2, 100, 200), ("M2", 2, 100, 200))
+    assert flagged(batch, cycles(("M1", 50, 300))) == [0, 1, 0]                    # a hit
+    assert flagged(batch, cycles(("M9", 50, 300))) == [0, 0, 0]                    # candidate cycles, but none for these machines
+    assert flagged(batch, cycles()) == [0, 0, 0]                                    # no cycle at all

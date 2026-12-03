@@ -300,7 +300,7 @@ def add_is_icd(batch : pl.DataFrame , cycles : pl.DataFrame , lookback_seconds :
             .filter((pl.col("datatype") == 2) & pl.col("sttime").is_not_null() & pl.col("ndtime").is_not_null())
             .select("_row", key.alias("_mc"), "sttime", "ndtime")
             .with_columns((pl.min_horizontal("sttime", "ndtime") - pl.duration(seconds=seconds)).alias("_low")))
-    hits = [pl.DataFrame(schema={"_row": pl.UInt32})]
+    hits : list[pl.DataFrame] = []         # frames of "_row"; the row index type is UInt32 or UInt64 depending on the polars build
     if down.height and cycles.height:
         cycles = cycles.filter((pl.col("sttime") < down["sttime"].max()) & (pl.col("sttime") >= down["_low"].min()))
     if down.height and cycles.height:
@@ -311,7 +311,9 @@ def add_is_icd(batch : pl.DataFrame , cycles : pl.DataFrame , lookback_seconds :
                 hits.append(rows.join_where(mine.drop("_mc"), pl.col("_cst") < pl.col("sttime"),
                                             pl.col("ndtime") < pl.col("_cnd"), pl.col("_cst") >= pl.col("_low"))
                             .select("_row"))
-    flagged = pl.concat(hits).unique()
+    # An empty result takes its type from the same call that made `_row`; a fixed UInt32 here failed on a polars build whose
+    # row index is UInt64 ("type UInt64 is incompatible with expected type UInt32" while joining the hits).
+    flagged = pl.concat(hits).unique() if hits else down.select("_row").clear()
     return (batch.with_row_index("_row")
             .with_columns(pl.col("_row").is_in(flagged["_row"].implode()).cast(pl.Int64).alias("is_icd"))
             .drop("_row"))

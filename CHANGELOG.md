@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- Fix: `autodata` stopped with `SchemaError: type UInt64 is incompatible with expected type UInt32` (failed to vstack column `_row`)
+  on a polars build whose row index is 64-bit. It happened only in a window that had at least one in-cycle downtime (ICD) hit.
+  The ICD step no longer assumes the index type. Run `autodata` again on the PC where it failed.
+
 ## 1.0.0
 
 First release for site engineers.

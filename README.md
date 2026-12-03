@@ -1,6 +1,6 @@
 # TPM migration: SQL Server → PostgreSQL
 
-**Version 1.0.0.** Copies the 31 mapped tables from SQL Server to PostgreSQL: the `master_data` tables, `production_core.autodata`
+**Version 1.0.1.** Copies the 31 mapped tables from SQL Server to PostgreSQL: the `master_data` tables, `production_core.autodata`
 and the shift tables of `analytics_historic`. One YAML file per table (`config/mappings/`) says where each target column comes from.
 It is a plain copy with column mapping and lookups, plus a merge of repeated keys in the two shift tables (section 5).
 
