@@ -1,0 +1,88 @@
+# Mapping: dbo.FocasWeb_RuntimeData (SQL Server) -> focas_core.focas_agg_runtime_data (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information and shift_details). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-07 against the QA server: TPM_PGSQL (source, 518 rows), RTE_Migration (0 rows), Devendra_migration (the table does
+# not exist: the table is then skipped as "not in source") and the testing Postgres (target). The 15 source columns are the same
+# wherever the table exists.
+# What the source holds in TPM_PGSQL: ShiftID, BatchTS, TotalStoppage, Reason and AlarmStatus are NULL in every row.
+# Stoppagetime is the length of the batch (BatchEnd - BatchStart) in seconds in every row. MachineStatus is Prod, Down or NO_DATA.
+# The live procedure etl.load_focas_agg_shiftwise writes this table: duration_sec = batch length, machine_status = Prod / Down / NO_DATA,
+#   reason, alarm_status and batch_ts = NULL, total_stoppage_sec = duration for a Down batch and 0 otherwise.
+#   Every batch is cut at the shift start and end (the readings of one shift only); ON CONFLICT (machine_iot_id, batch_start) DO NOTHING.
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: FocasWeb_RuntimeData
+  natural_key: [MachineID, BatchStart, BatchEnd]
+
+target:
+  schema: focas_core
+  table: focas_agg_runtime_data
+  primary_key: [id]                      # id is GENERATED ALWAYS AS IDENTITY: the database writes it, the migration never does
+  unique: [[machine_iot_id, batch_start]]   # unique index uq_focas_agg_runtime_data
+  dedupe: [[machine_iot_id, batch_start]]   # the first row of a key stays, the rest are listed as duplicate_key
+  # A batch that runs over a shift boundary is cut into one part per shift, as the live procedure does (it cuts every batch at the
+  # start and end of the shift): 05:30 - 20:30 with shifts 06:00 / 14:00 / 22:00 gives 05:30 - 06:00 (previous day's last shift),
+  # 06:00 - 14:00 and 14:00 - 20:30. Each part gets its own logical date, shift, batch_start, batch_end, duration_sec and shift_start / shift_end.
+  # The old source stored a crossing batch under two shifts (one cut, one uncut): both give the same parts, the repeat is listed as duplicate_key.
+  split_by_shift:
+    date: Date
+    shift: Shift
+    start: BatchStart
+    end: BatchEnd
+    duration: Stoppagetime
+    shift_start: ShiftStart
+    shift_end: ShiftEnd
+
+depends_on: [machine_information, shift_details]
+
+batching:
+  strategy: date_window
+  mode: days
+  days: 30
+  column: Date                           # the source column that decides the window (logical date)
+  boundaries: half_open
+  null_window: true                      # a row without a date is read and listed as an exception (logical_date is NOT NULL)
+
+columns:
+  - {dst: logical_date,        src: Date,         rule: cast, to: date}              # datetime -> date NN
+  - {dst: shift_id,            src: Shift,        rule: lookup, table: shift_details, match: {shift_name: Shift}, return: shift_id}   # integer NN; ShiftID is NULL in the source, so the id is looked up by shift name; a name not in shift_details gives NULL and the row is listed as null_in_not_null_column
+  - {dst: shift_name,          src: Shift,        rule: copy}                        # nvarchar -> text NN
+  - {dst: machine_iot_id,      src: MachineID,    rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # integer NN; an unknown machine is NOT migrated and is listed as dropped_no_parent
+  - {dst: machine_id,          src: MachineID,    rule: copy}                        # nvarchar -> text NN
+  - {dst: shift_start,         src: ShiftStart,   rule: copy}                        # datetime -> timestamp NN
+  - {dst: shift_end,           src: ShiftEnd,     rule: copy}                        # datetime -> timestamp NN
+  - {dst: batch_ts,            src: BatchTS,      rule: copy}                        # datetime -> timestamp (NULL in the source, as the live procedure writes it)
+  - {dst: batch_start,         src: BatchStart,   rule: copy}                        # datetime -> timestamp NN
+  - {dst: batch_end,           src: BatchEnd,     rule: copy}                        # datetime -> timestamp NN
+  - {dst: duration_sec,        src: Stoppagetime, rule: cast, to: "numeric(18,5)", null_as: zero}   # int -> numeric NN default 0; equals BatchEnd - BatchStart in every row of TPM_PGSQL
+  - {dst: machine_status,      src: MachineStatus, rule: copy}                       # nvarchar -> text: Prod / Down / NO_DATA
+  - {dst: reason,              src: Reason,       rule: copy}                        # nvarchar -> text (NULL in the source)
+  - {dst: alarm_status,        src: AlarmStatus,  rule: copy}                        # nvarchar -> text (NULL in the source)
+  - {dst: total_stoppage_sec,  src: Stoppagetime, rule: cast, to: "numeric(18,5)", when: {column: MachineStatus, in: ["Down"]}, null_as: zero}   # NN default 0; the batch length for a Down batch and 0 otherwise, like the live procedure (the source TotalStoppage is NULL in every row)
+
+# Target columns not written by this file
+defaults:
+  id: GENERATED ALWAYS AS IDENTITY       # written by the database
+  live_alarms_message: NULL              # no source column; the live aggregation fills it from the alarm tables
+  updated_at: CURRENT_TIMESTAMP          # column default; the source has no UpdatedTS
+
+# Source columns with no target
+unmapped_source:
+  - PlantID         # the target has no plant column
+  - ShiftID         # NULL in the source; shift_id is looked up in shift_details by the shift name
+  - TotalStoppage   # NULL in every row; total_stoppage_sec is derived from the batch length and MachineStatus instead
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "shift_id is resolved for every row"                  # NOT NULL; a shift name that is not in shift_details is listed as null_in_not_null_column
+  - "logical_date, shift_start, shift_end, batch_start and batch_end are not NULL"
+  - "(machine_iot_id, batch_start) is unique"             # unique index; batches are cut at the shift boundaries first (split_by_shift); a repeat of a part is listed as duplicate_key
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "A batch crossing a shift boundary is cut into one part per shift (target.split_by_shift), like the live procedure. Owner's decision 2026-12-07."
+  - "total_stoppage_sec = batch length for a Down batch, 0 otherwise, like the live procedure, because the source column is NULL. Proposed on 2026-12-07; owner to confirm."
+  - "live_alarms_message stays NULL (no source)."

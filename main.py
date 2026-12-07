@@ -12,6 +12,7 @@ import argparse
 import sys
 from datetime import datetime, time
 
+from pipeline.final_steps import load_final_steps
 from pipeline.mapping_config import MappingSet, load_mappings
 from pipeline.planner import plan_run, validate_selection, dependents
 from pipeline.runner import RunOptions, SelectionError, run_migration
@@ -154,7 +155,8 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
                 return EXIT_NO_TRACKING_SCHEMA
 
         try:
-            result = run_migration(ms, options, src, tgt, tracker, source_db=source_db, target_db=target_db)
+            result = run_migration(ms, options, src, tgt, tracker, source_db=source_db, target_db=target_db,
+                                   final_steps=load_final_steps())
         except SelectionError as e:
             for error in e.errors:
                 print("ERROR:", error)
