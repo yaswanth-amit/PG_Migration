@@ -1,0 +1,69 @@
+# Mapping: dbo.FocasWeb_HourwiseTimeInfo (SQL Server) -> focas_core.focas_agg_hourwise_summary (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information and shift_details). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-07 against the QA server: TPM_PGSQL (source, 888 rows) and the testing Postgres (target). The 13 source columns are
+# the source of this table (the source has no table called HourwiseSummary). In TPM_PGSQL there is no repeated (Date, MachineID, ShiftID, HourID)
+# and no NULL in the key or in the three time columns, so the target's unique index uq_focas_agg_hourwise_summary is met.
+# The live procedure etl.load_focas_agg_shiftwise writes this table one row per machine and master hour of the shift.
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: FocasWeb_HourwiseTimeInfo
+  natural_key: [Date, MachineID, ShiftID, HourID]
+
+target:
+  schema: focas_core
+  table: focas_agg_hourwise_summary
+  primary_key: [id]                      # id is GENERATED ALWAYS AS IDENTITY: the database writes it, the migration never does
+  unique: [[logical_date, machine_iot_id, shift_id, hour_id]]   # unique index uq_focas_agg_hourwise_summary
+  dedupe: [[logical_date, machine_iot_id, shift_id, hour_id]]   # first row of a key stays, the rest are listed as duplicate_key
+
+depends_on: [machine_information, shift_details, focas_agg_hourwise_cycles]   # the cycles load first: parts_count is summed from them (post_load)
+
+batching:
+  strategy: date_window
+  mode: days
+  days: 30
+  column: Date                           # the source column that decides the window (logical date)
+  boundaries: half_open
+  null_window: true                      # a row without a date is read and listed as an exception (logical_date is NOT NULL)
+
+columns:
+  - {dst: logical_date,        src: Date,          rule: cast, to: date}              # datetime -> date NN
+  - {dst: shift_id,            src: Shift,         rule: lookup, table: shift_details, match: {shift_name: Shift}, return: shift_id}   # integer NN; looked up by shift name (not from the source ShiftID); a name not in shift_details gives NULL and the row is listed as null_in_not_null_column
+  - {dst: shift_name,          src: Shift,         rule: copy}                        # nvarchar -> text NN
+  - {dst: machine_iot_id,      src: MachineID,     rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # integer NN; an unknown machine is NOT migrated and is listed as dropped_no_parent
+  - {dst: machine_id,          src: MachineID,     rule: copy}                        # nvarchar -> text NN
+  - {dst: hour_id,             src: HourID,        rule: copy}                        # int -> integer NN
+  - {dst: hour_start,          src: HourStart,     rule: copy}                        # datetime -> timestamp NN
+  - {dst: hour_end,            src: HourEnd,       rule: copy}                        # datetime -> timestamp NN
+  - {dst: power_on_time_sec,   src: PowerOntime,   rule: cast, to: "numeric(18,5)", null_as: zero}   # float -> numeric NN default 0
+  - {dst: operating_time_sec,  src: OperatingTime, rule: cast, to: "numeric(18,5)", null_as: zero}
+  - {dst: cut_time_sec,        src: CuttingTime,   rule: cast, to: "numeric(18,5)", null_as: zero}
+  - {dst: updated_at,          src: UpdatedTS,     rule: copy, null_as: ddl_default}  # datetime -> timestamp NN; NULL becomes now()
+
+# Target columns not written by this file
+defaults:
+  id: GENERATED ALWAYS AS IDENTITY       # written by the database
+  parts_count: 0                        # column default until a final step: the source has no part count; the live value is the sum of the hour's parts in the hourwise cycles
+
+# Source columns with no target
+unmapped_source:
+  - PlantID      # the target has no plant column
+  - ShiftID      # not copied: shift_id is looked up in shift_details by the shift name
+  - AutoID       # the source's own row number: the target generates id
+
+post_load:
+  - "parts_count is filled from the hourwise cycles by the final step config/final_steps/10_focas_agg_hourwise_summary_parts.sql, which the migration runs automatically after every table has loaded."
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "shift_id is resolved for every row"                  # NOT NULL; a shift name that is not in shift_details is listed as null_in_not_null_column
+  - "logical_date, hour_id, hour_start and hour_end are not NULL"
+  - "(logical_date, machine_iot_id, shift_id, hour_id) is unique"   # unique index; a repeat keeps the first row and is listed as duplicate_key
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "parts_count = the sum of parts_count of the hourwise cycles of the same (logical_date, machine, shift, hour), filled by a final step. Owner's decision 2026-12-07. The migration runs this step itself, at the end (config/final_steps)."

@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.1.0 (in progress, not released)
+
+**New: FOCAS aggregation tables (`focas_core`)**
+- Five new mappings: `focas_agg_shiftwise_summary`, `focas_agg_shiftwise_stoppages`, `focas_agg_runtime_data`,
+  `focas_agg_hourwise_summary` (source `FocasWeb_HourwiseTimeInfo`) and `focas_agg_hourwise_cycles`. All load in 30-day windows on the
+  source `Date`, look the shift up in `shift_details` by name (the source `ShiftID` is not used), and drop a row whose machine is not in
+  `machine_information` (listed as `dropped_no_parent`).
+- `focas_agg_shiftwise_summary`: `down_time_sec` is taken from the source `Stoppages` column with no threshold (owner's decision).
+- `focas_agg_hourwise_cycles`: of two rows with the same key the one with a program name is kept; an empty `ProgramBlock` becomes NULL.
+- `focas_agg_daywise_stoppages` is not migrated (no source, and no procedure loads it).
+
+**New: batches are cut at the shift boundaries** (`target.split_by_shift`, used by `focas_agg_runtime_data` and `focas_agg_shiftwise_stoppages`)
+- A batch that runs over a shift boundary becomes one part per shift, like the live procedure `etl.load_focas_agg_shiftwise`
+  (05:30 - 20:30 with shifts at 06:00 / 14:00 / 22:00 gives three parts). Each part gets its own logical date, shift, start, end and length.
+- The old source stored a crossing batch under two shifts; both copies give the same parts, so the repeat is listed as `duplicate_key`.
+- The run's row check counts the rows the cutting adds (rows read + rows added = rows loaded + exceptions).
+
+**New: final steps** (`config/final_steps/*.sql`, `pipeline/final_steps.py`)
+- SQL files that the migration runs on the target after every table has loaded, in file-name order. A file starts with
+  `-- requires: <tables>` and is skipped (and reported) when one of them was not migrated. A real run commits each step; a rehearsal rolls
+  it back. A failing step is reported and the next one still runs; the run is then marked failed. `main.py` prints them under the table list.
+- `10_` fills `focas_agg_hourwise_summary.parts_count` from the hourwise cycles; `20_` fills `focas_agg_shiftwise_summary.target_time_sec`
+  from the hourwise cycles; `30_` builds `focas_agg_daywise_summary` as the sum of the day's shift rows (no source table exists; the live
+  procedure recomputes the counter times from raw readings, so the two can differ slightly).
+
+**Other mapping changes**
+- `production_core.autodata`: a row whose machine is not in `machine_information` is no longer loaded (listed as `dropped_no_parent`).
+- New mapping `config.planned_down_times`; the `tpmweb_efficiency_color_coding` mapping was removed.
+- `target.dedupe_prefer` (`in_shift`, `first_by`): decides which copy of a repeated key is kept (available for any mapping).
+- `requirements.txt`: `polars[rtcompat]` instead of `polars`, for PCs whose CPU lacks the newer instructions.
+- 35 mappings; 380 tests.
+
+**Not done yet / open**
+- Nothing here has been run on a database; a real run needs testing and the normal change-control approval.
+- Batches are cut with the current `shift_details` hours; source rows of 23 - 24 Nov used a 13:00 shift boundary.
+- A batch cut into parts can land on the neighbouring 30-day window, where reloading that window may remove or duplicate it.
+- The two TPM tables `analytics_historic.hourwise_cycles` and `hourwise_time_info` are not mapped yet.
+- New rows added to the source after a table was migrated are not picked up unless the window is run again with resume off.
+
 ## 1.0.2
 
 - Fix: a real migration started after a rehearsal in the same page session kept the rehearsal's "Only the first N windows" = 2, so
