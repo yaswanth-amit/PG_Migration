@@ -1,3 +1,4 @@
+"""Reads the columns, defaults and unique keys of a target table, and maps Postgres types to Polars types."""
 import re
 from dataclasses import dataclass
 

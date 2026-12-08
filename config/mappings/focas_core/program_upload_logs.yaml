@@ -1,0 +1,48 @@
+# Mapping: dbo.MachineProgramTransferDetails (SQL Server) -> focas_core.program_upload_logs (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-08 against TPM_PGSQL (source, 0 rows) and the testing Postgres tpm_baseline_qa (target, 3 rows written by the
+# live screen). Source table named by the owner.
+# The live function focas_core.upsert_program_upload_logs writes this table: it looks the machine up in machine_information by
+#   machine_id (an unknown or NULL machine is refused) and inserts every call, with no check for repeats.
+# What the target holds: program_no as the screen sends it ('O36()', 'O48 - Copy'), event_type 'Upload'.
+#   get_program_upload_history shows only rows with event_type = 'Upload'; other Event values are migrated but not shown there.
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: MachineProgramTransferDetails
+  natural_key: [MachineID, ProgramNo, UpdatedTS]
+
+target:
+  schema: focas_core
+  table: program_upload_logs
+  primary_key: [id]                      # bigint from sequence program_upload_logs_id_seq; the source IDD is not migrated
+  unique: []                             # no unique constraint; repeats are loaded, like the live function
+
+depends_on: [machine_information]
+
+columns:
+  - {dst: machine_iot_id, src: MachineID, rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, drop_null_key: true, return: iot_id}   # integer (nullable); a row without a machine master is NOT migrated and is listed as dropped_no_parent: an unknown machine and a NULL MachineID alike, as the live function refuses both (owner's decision 2026-12-08)
+  - {dst: program_no,     src: ProgramNo, rule: copy}    # nvarchar(1000) -> text, copied as stored
+  - {dst: updated_by,     src: UpdatedBy, rule: copy}    # nvarchar(100) -> text; kept as stored (NOT the 'pct' fallback: this is the user who transferred the program, not a row-audit column)
+  - {dst: updated_ts,     src: UpdatedTS, rule: copy}    # datetime -> timestamp
+  - {dst: event_type,     src: Event,     rule: copy}    # nvarchar(200) -> text, e.g. 'Upload'
+
+# Target columns not written by this file
+defaults:
+  id: sequence program_upload_logs_id_seq
+
+# Source columns with no target
+unmapped_source:
+  - IDD             # source row number; never migrated (ids come from the target sequence)
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "Source table MachineProgramTransferDetails named by the owner on 2026-12-08."
+  - "A row without a machine master is discarded (dropped_no_parent): an unknown machine and a NULL MachineID (lookup option drop_null_key). Owner's decision 2026-12-08."
+  - "updated_by keeps the source value, NULL stays NULL (no 'pct' fallback). Owner to confirm."

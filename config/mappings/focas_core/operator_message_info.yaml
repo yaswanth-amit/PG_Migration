@@ -1,0 +1,55 @@
+# Mapping: dbo.Focas_AlarmHistory (SQL Server, rows with AlarmGroupNo = 9999) -> focas_core.operator_message_info (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-08 against TPM_PGSQL (source: 1 of 149 rows has AlarmGroupNo 9999) and the testing Postgres tpm_baseline_qa
+# (target 8 rows, e.g. alarm_no '2200', alarm_group_no '9999', 'CHECK CNC ETHERNET COMMUNICATION').
+# The other half of the split of Focas_AlarmHistory: see alarm_history.yaml. The live function
+# focas_core.load_stg_alarms_to_alarm_history writes this table with alarm_no::text and alarm_group_no::text.
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: Focas_AlarmHistory
+  natural_key: [ID]
+  filter: "a.[AlarmGroupNo] = 9999"      # fixed row condition (source.filter): the operator messages only
+
+target:
+  schema: focas_core
+  table: operator_message_info
+  primary_key: [id]                      # bigint from sequence operator_message_info_id_seq; the source ID is not migrated
+  unique: []                             # no unique constraint
+  dedupe: [[machine_iot_id, alarm_no, alarm_group_no, alarm_message, alarm_time]]   # like the live SELECT DISTINCT; a repeat is listed as duplicate_key
+
+depends_on: [machine_information]
+
+columns:
+  - {dst: machine_iot_id,  src: MachineID,    rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # nvarchar(100) -> integer; an unknown machine is NOT migrated and is listed as dropped_no_parent
+  - {dst: alarm_no,        src: AlarmNo,      rule: cast, to: text}    # bigint -> text, as the live function (alarm_no::text)
+  - {dst: alarm_group_no,  src: AlarmGroupNo, rule: cast, to: text}    # bigint -> text; always '9999' here
+  - {dst: alarm_message,   src: AlarmMSG,     rule: copy}              # nvarchar(510) -> text
+  - {dst: alarm_time,      src: AlarmTime,    rule: copy}              # datetime -> timestamp
+
+# Target columns not written by this file
+defaults:
+  id: sequence operator_message_info_id_seq
+
+# Source columns with no target
+unmapped_source:
+  - ID               # source row number; never migrated (ids come from the target sequence)
+  - AlarmAxisNo
+  - AlarmTotAxisNo
+  - AlarmGCode
+  - AlarmOtherCode
+  - AlarmMPos
+  - AlarmAPos
+  - EndTime
+  - AckStatus
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "Operator messages (AlarmGroupNo = 9999) are kept out of alarm_history and go here, given by the owner on 2026-12-08."
+  - "A row with a NULL alarm_time is migrated (the live function skips it). None in TPM_PGSQL. Owner to confirm."

@@ -1,3 +1,4 @@
+"""Step 3 of 3, LOAD: writes the transformed rows to PostgreSQL with COPY inside a transaction, and the exceptions report."""
 import re
 import time
 from dataclasses import dataclass, field

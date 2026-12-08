@@ -1,0 +1,48 @@
+# Mapping: dbo.Focas_CycleDetails (SQL Server) -> focas_core.focas_cycle_details (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-08 against TPM_PGSQL (source, 0 rows) and the testing Postgres tpm_baseline_qa (target, 0 rows). Source table
+# named by the owner. Source: ID (identity), MachineID, ProgramNo, CycleTime (int), CNCTimeStamp, BatchTS. All columns map one to one.
+# The target keeps both the machine name (machine_id) and its iot id (machine_iot_id), and is unique on (machine_iot_id, cnc_timestamp).
+# CycleTime is taken as seconds (target cycle_time_sec).
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: Focas_CycleDetails
+  natural_key: [MachineID, CNCTimeStamp]
+
+target:
+  schema: focas_core
+  table: focas_cycle_details
+  primary_key: [id]                      # id is GENERATED ALWAYS AS IDENTITY: the database writes it, the migration never does
+  unique: [[machine_iot_id, cnc_timestamp]]   # unique index uq_focas_cycle_details; the first row of a key stays, a repeat is listed as duplicate_key
+
+depends_on: [machine_information]
+
+columns:
+  - {dst: machine_iot_id, src: MachineID,    rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # nvarchar(100) NN -> integer NN; an unknown machine is NOT migrated and is listed as dropped_no_parent
+  - {dst: machine_id,     src: MachineID,    rule: copy}                                   # nvarchar(100) NN -> text NN
+  - {dst: program_no,     src: ProgramNo,    rule: copy}                                   # nvarchar(100) NN -> text NN
+  - {dst: cycle_time_sec, src: CycleTime,    rule: cast, to: "numeric(12,2)"}              # int NN -> numeric(12,2) NN (seconds)
+  - {dst: cnc_timestamp,  src: CNCTimeStamp, rule: copy}                                   # datetime NN -> timestamp NN
+  - {dst: batch_ts,       src: BatchTS,      rule: copy}                                   # datetime -> timestamp
+
+# Target columns not written by this file
+defaults:
+  id: GENERATED ALWAYS AS IDENTITY       # written by the database
+  created_at: now()                      # column default (NOT NULL); the source has no such column
+
+# Source columns with no target
+unmapped_source:
+  - ID              # source row number; never migrated
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "(machine_iot_id, cnc_timestamp) is unique"           # unique index; a repeat is listed as duplicate_key
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "Source table Focas_CycleDetails named by the owner on 2026-12-08."
+  - "CycleTime is read as seconds. Confirmed by owner 2026-12-08."

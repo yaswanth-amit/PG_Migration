@@ -1,3 +1,5 @@
+"""Opens the source (SQL Server, pyodbc) and target (PostgreSQL, psycopg) connections from config/connections.yaml or from the
+settings typed on the page (kept in memory, never saved)."""
 import pyodbc
 import psycopg
 import json
@@ -10,6 +12,14 @@ BASE_DIR = Path(__file__).resolve().parent.parent      # the project folder
 CONFIG_PATH = BASE_DIR/"config"/"connections.yaml"
 ENV_PATH =  BASE_DIR / ".env"
 CONNECT_TIMEOUT_SECONDS = 30
+
+# Target session limits. Without them a load that queues behind someone's DDL waits for ever (and everything
+# queues behind it), and a crashed client can hold a transaction open for ever. Seconds; 0 switches a limit off.
+# Each can be changed with an environment variable, for example MIGRATION_STATEMENT_TIMEOUT_S=14400.
+APPLICATION_NAME = "tpm-migration"          # shown in pg_stat_activity, so a DBA can tell this tool's sessions apart
+DEFAULT_LOCK_TIMEOUT_S = 30                 # waiting for a lock (a DELETE or COPY behind DDL, a sequence, a parent row)
+DEFAULT_STATEMENT_TIMEOUT_S = 7200          # one statement; generous: a final-step SQL file can aggregate a lot
+DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_S = 1800   # a transaction waits while the next batch is read from the source
 
 
 def _load_dotenv(env_file : Path = ENV_PATH) -> None:
@@ -147,9 +157,46 @@ def source_connection():
     finally:
         conn.close()
 
+def _seconds_from_env(name : str , default : int) -> int:
+    text = os.environ.get(name)
+    if text is None or text.strip() == "":
+        return default
+    try:
+        value = int(text)
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number of seconds, not '{text}'") from None
+    if value < 0:
+        raise ValueError(f"{name} must not be negative")
+    return value
+
+
+def session_limits() -> dict[str, int]:
+    """The target session limits in seconds (name of the PostgreSQL setting -> seconds)."""
+    return {
+        "lock_timeout": _seconds_from_env("MIGRATION_LOCK_TIMEOUT_S", DEFAULT_LOCK_TIMEOUT_S),
+        "statement_timeout": _seconds_from_env("MIGRATION_STATEMENT_TIMEOUT_S", DEFAULT_STATEMENT_TIMEOUT_S),
+        "idle_in_transaction_session_timeout": _seconds_from_env("MIGRATION_IDLE_TX_TIMEOUT_S",
+                                                                 DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_S),
+    }
+
+
+def apply_session_limits(conn , limits : dict[str, int]) -> None:
+    """SET the limits for this session. Plain SET (not the 'options' startup parameter), so it also works
+    through a pooler that refuses startup parameters. The values are integers, so the text is safe."""
+    was_autocommit = conn.autocommit
+    conn.autocommit = True                                  # no transaction is opened by the SETs
+    try:
+        with conn.cursor() as cur:
+            for name, seconds in limits.items():
+                cur.execute(f"SET {name} = {int(seconds) * 1000}")
+    finally:
+        conn.autocommit = was_autocommit
+
+
 @contextmanager
-def target_connection():
+def target_connection(application_name : str = APPLICATION_NAME):
     settings = load_settings()["target"]
+    limits = session_limits()                               # validated before anything connects
 
     conn = psycopg.connect(
         host=settings["host"],
@@ -158,7 +205,13 @@ def target_connection():
         user=settings["user"],
         password=settings["password"],
         connect_timeout=CONNECT_TIMEOUT_SECONDS,
+        application_name=application_name,
     )
+    try:
+        apply_session_limits(conn, limits)
+    except Exception:
+        conn.close()
+        raise
     try:
         yield conn
         conn.commit()

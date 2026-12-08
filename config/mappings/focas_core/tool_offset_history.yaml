@@ -1,0 +1,73 @@
+# Mapping: dbo.Focas_ToolOffsetHistory (SQL Server) -> focas_core.tool_offset_history (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-08 against TPM_PGSQL (source, 8 rows: 4 'Wear' + 4 'Geom', machine VMC-01) and the testing Postgres
+# tpm_baseline_qa (target, 1,303 rows written by the live service: offset_type Wear / Geom / Geometry).
+# WHERE THE VALUES ARE: in the source every row keeps its four values in WearOffsetX / Z / R / T, whatever the OffsetType is; the
+#   GeometryOffsetX / Z / R / T columns are NULL in all 8 rows. The live target stores a Geom row in geometry_offset_1..4 and
+#   leaves wear_offset_1..4 NULL (checked: Geom 156 rows, Geometry 385 rows -> geometry_offset_1 filled, wear_offset_1 empty; Wear 762 rows -> the opposite).
+#   So the four values go to wear_offset_N for a Wear row and to geometry_offset_N for a Geom / Geometry row.
+# Position: X -> 1, Z -> 2, R -> 3, T -> 4 (the live loader writes wear_offset_1..4 / geometry_offset_1..4 from the staging columns in that order).
+# The live function focas_core.load_stg_tool_offset_history writes offset_type as COALESCE(NULLIF(offset_type, ''), 'UNKNOWN') and
+#   adds a history row only when a value differs from tool_offset_current; the migration copies every row and does not fill the current table.
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: Focas_ToolOffsetHistory
+  natural_key: [ID]
+
+target:
+  schema: focas_core
+  table: tool_offset_history
+  primary_key: [id]                      # bigint from sequence tool_offset_history_id_seq; the source ID is not migrated
+  unique: []                             # no unique constraint; rows are loaded one for one
+
+depends_on: [machine_information]
+
+columns:
+  - {dst: machine_iot_id,     src: MachineID,        rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # nvarchar(100) NN -> integer NN; an unknown machine is NOT migrated and is listed as dropped_no_parent
+  - {dst: machine_timestamp,  src: MachineTimeStamp, rule: copy}                  # datetime -> timestamp
+  - {dst: program_number,     src: ProgramNumber,    rule: copy}                  # nvarchar(100) -> text
+  - {dst: tool_no,            src: ToolNo,           rule: copy}                  # int
+  - {dst: tool_sequence_num,  src: ToolSequenceNum,  rule: copy}                  # int (NULL in the 8 source rows)
+  - {dst: cutting_time,       src: CuttingTime,      rule: copy}                  # float -> double precision (NULL in the 8 source rows)
+  - {dst: tool_usage_time,    src: ToolUsageTime,    rule: copy}                  # float -> double precision (NULL in the 8 source rows)
+  - {dst: offset_no,          src: OffsetNo,         rule: copy}                  # int
+  # --- the four values of a row: wear columns unless the row is a geometry row ---
+  - {dst: wear_offset_1,      src: WearOffsetX, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, not_in: [Geom, Geometry]}}   # float -> numeric(10,3)
+  - {dst: wear_offset_2,      src: WearOffsetZ, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, not_in: [Geom, Geometry]}}
+  - {dst: wear_offset_3,      src: WearOffsetR, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, not_in: [Geom, Geometry]}}
+  - {dst: wear_offset_4,      src: WearOffsetT, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, not_in: [Geom, Geometry]}}
+  - {dst: geometry_offset_1,  src: WearOffsetX, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, in: [Geom, Geometry]}}   # the geometry values sit in the Wear* columns of the source
+  - {dst: geometry_offset_2,  src: WearOffsetZ, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, in: [Geom, Geometry]}}
+  - {dst: geometry_offset_3,  src: WearOffsetR, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, in: [Geom, Geometry]}}
+  - {dst: geometry_offset_4,  src: WearOffsetT, rule: cast, to: "numeric(10,3)", when: {column: OffsetType, in: [Geom, Geometry]}}
+  - {dst: machine_mode,       src: MachineMode,      rule: copy}                  # nvarchar(100) -> text
+  - {dst: offset_type,        src: OffsetType,       rule: coalesce, blank_as_null: true, fallback: UNKNOWN}   # empty or NULL -> 'UNKNOWN', like the live NULLIF / COALESCE
+
+# Target columns not written by this file
+defaults:
+  id: sequence tool_offset_history_id_seq
+  created_at: now()                      # column default (NOT NULL); the source has no such column
+
+# Source columns with no target
+unmapped_source:
+  - ID                # source row number; never migrated
+  - GeometryOffsetX   # NULL in every row of TPM_PGSQL (the geometry values are in WearOffset*); see decisions
+  - GeometryOffsetZ
+  - GeometryOffsetR
+  - GeometryOffsetT
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "every WearOffset value is in exactly one of wear_offset_N / geometry_offset_N"
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "Source table Focas_ToolOffsetHistory named by the owner on 2026-12-08."
+  - "A Geom / Geometry row moves its WearOffsetX/Z/R/T to geometry_offset_1..4 (the source keeps them in the Wear columns, the live service keeps them in the geometry columns). Verified on the data of both databases. Owner to confirm."
+  - "GeometryOffsetX/Z/R/T are not migrated: all NULL in TPM_PGSQL. If another source database fills them, their values would be lost - check before using this mapping there."
+  - "A row whose OffsetType is neither Geom nor Geometry (also NULL / empty) keeps its values in the wear columns."
+  - "Rows are copied one for one (no 'only when changed' filter) and tool_offset_current is not filled. The live function skips a row without program number or offset_no; the migration loads it."

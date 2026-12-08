@@ -1,0 +1,47 @@
+# Mapping: dbo.Focas_PredictiveMaintenanceMaster (SQL Server) -> focas_core.focas_predictive_maintenance_master (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: no dependencies (keyed by the machine maker MTB text, not by a machine id). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-08 against TPM_PGSQL (source, 0 rows) and the testing Postgres tpm_baseline_qa (target, 0 rows).
+# Source table named by the owner. Source PK (MTB, AlarmNo) = target PK (machine_mtb, alarm_no).
+# The 8 source columns map one to one; no Postgres function writes this table (it is a settings master).
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: Focas_PredictiveMaintenanceMaster
+  natural_key: [MTB, AlarmNo]
+
+target:
+  schema: focas_core
+  table: focas_predictive_maintenance_master
+  primary_key: [machine_mtb, alarm_no]   # same key as the source PK, so repeats cannot occur
+  unique: []
+
+depends_on: []
+
+columns:
+  - {dst: machine_mtb,              src: MTB,                   rule: copy}        # nvarchar(100) NN -> text NN
+  - {dst: alarm_no,                 src: AlarmNo,               rule: copy}        # int NN -> integer NN
+  - {dst: alarm_description,        src: AlarmDesc,             rule: copy}        # nvarchar(1000) NN -> text
+  - {dst: duration_type,            src: DurationType,          rule: copy}        # nvarchar(100) -> text
+  - {dst: duration_in,              src: DurationIn,            rule: copy}        # nvarchar(100) -> text
+  - {dst: target_d_location,        src: TargetDLocation,       rule: copy}        # int NN -> integer
+  - {dst: current_value_d_location, src: CurrentValueDLocation, rule: copy}        # int NN -> integer
+  - {dst: is_enabled,               src: IsEnabled,             rule: copy}        # bit NN -> boolean
+  - {dst: created_at,               src: null,                  rule: load_time}   # no source column; set to the load time (as shift_details)
+
+# Target columns not written by this file
+defaults:
+  updated_at: NULL                       # no source column and no DDL default: stays NULL (conventions: missing_source_column)
+
+# Source columns with no target: none
+unmapped_source: []
+
+checks:
+  - "(machine_mtb, alarm_no) is unique"  # primary key; guaranteed by the source PK
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "Source table Focas_PredictiveMaintenanceMaster named by the owner on 2026-12-08."
+  - "created_at = load time: confirmed by owner 2026-12-08. updated_at = NULL (the source has neither; no DDL default)."

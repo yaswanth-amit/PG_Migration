@@ -2,6 +2,36 @@
 
 ## 1.1.0 (in progress, not released)
 
+**Code structure (no behaviour change)**
+- `pipeline/transform.py` split: `rules.py` (column rules), `shifts.py` (shift-hour logic), `transform_types.py`; `ui/services.py` became the
+  package `ui/services/` (common, database, catalog, launch, progress, files, display). Old import paths keep working.
+- New `docs/DEVELOPER_GUIDE.md`, `pipeline/README.md`, `ui/README.md`; a docstring in every module.
+
+**New: one run at a time, and limits on the target session**
+- Every `run` first takes a PostgreSQL advisory lock (`pipeline/run_lock.py`) on its own connection and stops with exit code 4 when
+  another run holds it (the page and the command line, or two people). The server releases it if the process dies. It blocks nothing else.
+  It needs a direct (or session-pooled) connection to PostgreSQL, not a transaction-pooling PgBouncer.
+- Target connections now set `application_name` (`tpm-migration`, `-tracker`, `-run-lock`) and `lock_timeout` 30 s,
+  `statement_timeout` 2 h, `idle_in_transaction_session_timeout` 30 min. Change with `MIGRATION_LOCK_TIMEOUT_S`,
+  `MIGRATION_STATEMENT_TIMEOUT_S`, `MIGRATION_IDLE_TX_TIMEOUT_S` (seconds, 0 = off).
+
+**New: Schema mapping page (developer mode)**
+- Pulls the tables and columns of both databases (read-only, names and types only). Three tabs: Overview (per mapped table: columns
+  mapped / left out / undecided, type problems, health), Table columns (source → target map with a data-type check ✅ ⚠️ ⛔, the
+  columns nobody maps, saved choices with YAML download, "Rehearse this table"), Tables not mapped (source tables nobody reads with a
+  suggested target, target tables nobody fills, starter YAML draft for a pair).
+- The starter draft is editable: every target column is a row where the source column, the rule and its details can be changed or set
+  to (unmapped); the YAML is written again and each change is type-checked.
+- The edited draft is validated as a whole after every change (type fit, cast type, lengths and precision, NULL into NOT NULL, required
+  and key columns, lookups, a source used twice, unrelated names). ⛔ problems switch the YAML download off.
+- A ❓ Help tab explains each starter-draft rule (when it is used, an example line) and lists the lookups learned from the reviewed mappings.
+- Nothing maps automatically (cross-database); a reviewed mapping is never changed, choices only fill gaps in `config/overrides`.
+- The starter YAML draft follows the reviewed mappings (`ui/draft_rules.py` learns from them): ids they resolve through a lookup become
+  lookups with `depends_on`, renames they use (UpdatedTS -> updated_at), conversions with the target type, `null_as` / fallback for NOT NULL
+  targets, flags as `bool`, audit columns by convention (`updated_by`, `created_at`, `is_active`), keys from both databases, a `batching`
+  hint for big tables. Checked on all 46 unmapped pairs of the QA databases: every draft is valid YAML.
+- New `ui/schema_view.py` (logic) and `tests/test_schema_view.py`; 414 tests pass.
+
 **New: FOCAS aggregation tables (`focas_core`)**
 - Five new mappings: `focas_agg_shiftwise_summary`, `focas_agg_shiftwise_stoppages`, `focas_agg_runtime_data`,
   `focas_agg_hourwise_summary` (source `FocasWeb_HourwiseTimeInfo`) and `focas_agg_hourwise_cycles`. All load in 30-day windows on the
@@ -24,6 +54,43 @@
 - `10_` fills `focas_agg_hourwise_summary.parts_count` from the hourwise cycles; `20_` fills `focas_agg_shiftwise_summary.target_time_sec`
   from the hourwise cycles; `30_` builds `focas_agg_daywise_summary` as the sum of the day's shift rows (no source table exists; the live
   procedure recomputes the counter times from raw readings, so the two can differ slightly).
+
+**New: program log tables (`focas_core`)**
+- `program_change_logs` from `ParameterDetailsLog` (the only source table with PreviousData / ChangedData / ChangedAt / ChangedBy;
+  `ParameterID` holds the program, e.g. `O5588()`). A repeat of (machine, program, previous, changed) is listed as `duplicate_key`,
+  like the live function `upsert_program_change_logs`.
+- `program_upload_logs` from `MachineProgramTransferDetails` (`Event` -> `event_type`). Repeats are loaded, like the live function.
+- Both: an unknown machine is not loaded (`dropped_no_parent`); `IDD` is not migrated. The source `TPM_PGSQL` has 1 and 0 rows.
+- `focas_predictive_maintenance_master` from `Focas_PredictiveMaintenanceMaster` (no dependencies; `created_at` = load time,
+  `updated_at` NULL) and `focas_predictive_maintenance_history` from `Focas_PredictiveMaintenance` (machine looked up, unknown machine
+  dropped). The history is copied one for one (the live "only when changed" filter is not applied) and
+  `focas_predictive_maintenance_current` is not filled. The source `TPM_PGSQL` has 0 and 2 rows.
+- `focas_tool_life_history` from `Focas_ToolLife` (12,540 rows in `TPM_PGSQL`). The machine is matched on `machine_id` (the source holds
+  the name), component / operation on interface id; an unknown machine is dropped, an unknown component or operation keeps its
+  interface id with a NULL iot id (most source rows: component `1000` is not in the master). Copied one for one;
+  `focas_tool_life_current` is not filled.
+- `alarm_history` and `operator_message_info`: one source table, `Focas_AlarmHistory` (149 rows in `TPM_PGSQL`), split on
+  `AlarmGroupNo`: 9999 (operator messages) goes to `operator_message_info` (`alarm_no` / `alarm_group_no` as text), every other
+  row to `alarm_history`, like `load_stg_alarms_to_alarm_history`. Repeats are dropped like the live `DISTINCT`; an unknown machine is dropped.
+- `alarm_master` from `Focas_AlarmMaster` (0 rows in `TPM_PGSQL`): a plain copy of the 9 data columns, no dependencies; `updated_by` = `'pct'`.
+- `alarm_category` from `Focas_AlarmCategory` (18 rows in `TPM_PGSQL`: the FANUC alarm types): `AlarmNo` -> `alarm_group_no`, `Name` -> `name`;
+  no dependencies, `updated_by` = `'pct'`.
+- `focas_cycle_details` from `Focas_CycleDetails` and `focas_programwise_target` from `Focas_ProgramwiseTarget` (both 0 rows in
+  `TPM_PGSQL`). Both keep the machine name and look up the iot id (unknown machine dropped), and are unique on (machine, timestamp) and
+  (machine, program): a repeat is listed as `duplicate_key`. In the programwise target a NULL `Target` / `Cycletime` becomes 0 (DDL default).
+- `focas_spindle_info` from `Focas_SpindleInfo` (72,891 rows in `TPM_PGSQL`: machines CNC-01 and VMC-01, axes X / Z / Spindle, three rows per
+  timestamp). Copied one for one (no unique key on the target); the decimals widen to numeric(18,4); an unknown machine is dropped.
+- `mtb_alarm_master` from `MTB_AlarmMaster` (0 rows in `TPM_PGSQL`): plain copy, a NULL `IsCritical` becomes false, `updated_by` = `'pct'`.
+- New lookup option `drop_null_key: true` (with `on_miss: drop`): a NULL key is dropped too, listed as `dropped_no_parent`. Used by
+  `program_upload_logs`: a row without a machine master (unknown or NULL machine) is discarded (owner, 2026-12-08).
+- `tool_offset_history` from `Focas_ToolOffsetHistory` (8 rows in `TPM_PGSQL`). The source keeps all four values of a row in
+  `WearOffsetX/Z/R/T` (its `GeometryOffset*` columns are empty); the live service keeps a `Geom` / `Geometry` row in
+  `geometry_offset_1..4`. So the four values go to `wear_offset_1..4` for a Wear row and to `geometry_offset_1..4` for a Geom / Geometry
+  row (X, Z, R, T = 1, 2, 3, 4); `offset_type` empty or NULL becomes `UNKNOWN`, like the live loader. Copied one for one;
+  `tool_offset_current` is not filled.
+- New condition `when: {column: X, not_in: [..]}` for a rule (every other row, a NULL included), next to `in`.
+- New mapping key `source.filter`: a fixed SQL condition written in the mapping file (child columns as `a.[Column]`). It is applied to
+  every read of the source (data, row count, date range), so a table split over several targets counts only its own rows.
 
 **Other mapping changes**
 - `production_core.autodata`: a row whose machine is not in `machine_information` is no longer loaded (listed as `dropped_no_parent`).

@@ -313,6 +313,24 @@ def test_the_developer_can_open_mapping_and_history(monkeypatch):
     assert not at.exception and any("Past runs" in s.value for s in at.subheader)
 
 
+def test_the_starter_draft_can_be_edited_on_the_mapping_page(monkeypatch):
+    """With both catalogs available, the 'Tables not mapped' tab shows an editor for the draft and no error."""
+    src = {"dbo.brand_new": {"schema": "dbo", "name": "Brand_New", "rows": 5, "columns": [
+        {"name": "Name", "type": "varchar", "type_text": "varchar(20)", "nullable": False}]}}
+    tgt = {"public.brand_new": {"schema": "public", "name": "brand_new", "columns": [
+        {"name": "name", "pg_type": "text", "nullable": False, "generated": False, "default": ""}]}}
+    monkeypatch.setattr(services, "fetch_source_catalog", lambda: (src, None))
+    monkeypatch.setattr(services, "fetch_target_catalog", lambda: (tgt, None))
+    monkeypatch.setattr(services, "fetch_target_schemas", lambda ms: ({}, None))
+    st.cache_data.clear()
+    at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_MAPPING)
+    assert not at.exception, at.exception
+    assert any(s.key == "starter_src" for s in at.selectbox)
+    assert any("Change a column or its rule" in m.value for m in at.markdown)
+    assert any("dst: name, src: Name" in c.value for c in at.code)
+    st.cache_data.clear()
+
+
 def test_the_run_environment_carries_the_settings_only_when_given():
     settings = {"source": {"server": "s", "database": "d"}, "target": {"host": "h", "database": "t"}}
     env = services.run_environment(settings)
