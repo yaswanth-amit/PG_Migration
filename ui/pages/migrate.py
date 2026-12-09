@@ -9,7 +9,6 @@ from datetime import date, datetime
 import pandas as pd
 import streamlit as st
 
-from pipeline import load_methods as lm
 from pipeline.planner import plan_run, validate_selection, with_dependencies
 from ui import components as view
 from ui import context, services
@@ -25,64 +24,27 @@ REHEARSAL_ENABLED = False
 def selected_tables(ctx) -> set[str]:
     if not ctx.dev:
         return set(ctx.remaining)          # field: whatever is not in the target yet, in dependency order
-    ss = st.session_state
-    hidden, picked = ss.get("_hidden", set()), ss.get("_picked", {})
-    # a table that the schema filter hides has no checkbox this run, so its choice is kept in `_picked`
-    return {n for n in ctx.names if (picked.get(n) if n in hidden else ss.get(f"sel_{n}"))}
-
-
-def _mark(name : str , value : bool) -> None:
-    """Tick or untick a table (its checkbox and the copy that survives the schema filter)."""
-    st.session_state[f"sel_{name}"] = value
-    st.session_state.setdefault("_picked", {})[name] = value
+    return {n for n in ctx.names if st.session_state.get(f"sel_{n}")}
 
 
 def _select_all(names):
     for n in names:
-        _mark(n, True)
+        st.session_state[f"sel_{n}"] = True
 
 
 def _clear_all(names):
     for n in names:
-        _mark(n, False)
+        st.session_state[f"sel_{n}"] = False
 
 
 def _select_masters(ms, names):
     for n in names:
-        _mark(n, "batching" not in ms.tables[n].raw)
+        st.session_state[f"sel_{n}"] = "batching" not in ms.tables[n].raw
 
 
 def _add_required(ctx):
     for n in with_dependencies(selected_tables(ctx), ctx.ms.tables, ctx.completed):
-        _mark(n, True)
-
-
-def _show_schema(schema : str):
-    st.session_state["schema_view"] = schema
-
-
-def _schemas(ctx) -> dict[str, list[str]]:
-    """The target schemas of the mapped tables, each with its tables (the schema a table is loaded into)."""
-    out : dict[str, list[str]] = {}
-    for n in ctx.names:
-        schema = (ctx.ms.tables[n].raw.get("target") or {}).get("schema") or "public"
-        out.setdefault(schema, []).append(n)
-    return dict(sorted(out.items()))
-
-
-ALL = "All"
-SHORT = {lm.FIRST_LOAD: "Once", lm.WINDOW: "By date window", lm.UPSERT: "Update + add"}
-
-
-def chosen_methods(ctx) -> dict[str, str]:
-    """Developer: the tables ticked with a method other than their default (table -> method). A table that is not ticked
-    keeps no choice: unticking puts it back to its default, so an old choice can never ride along by accident."""
-    out = {}
-    for name in selected_tables(ctx):
-        method = st.session_state.get(f"method_{name}")
-        if method and method != lm.default_method(ctx.ms.tables[name]):
-            out[name] = method
-    return out
+        st.session_state[f"sel_{n}"] = True
 
 
 def _row_counts(ctx, row : dict) -> tuple[str, str]:
@@ -100,42 +62,21 @@ def _row_counts(ctx, row : dict) -> tuple[str, str]:
 def _dev_chooser(ctx) -> list[str]:
     """Developer: tick the tables. Returns the selection errors."""
     st.markdown("#### Choose the tables")
-    schemas = _schemas(ctx)
-    ss = st.session_state
-    shown = ss.get("schema_view", ALL)
-    if shown != ALL and shown not in schemas:
-        shown = ss["schema_view"] = ALL
-    visible = [n for n in ctx.names if shown == ALL or n in schemas[shown]]
-
-    st.caption("Show the tables of one schema:")
-    tabs = st.columns(len(schemas) + 1)
-    tabs[0].button(f"All ({len(ctx.names)})", on_click=_show_schema, args=(ALL,), key="schema_all",
-                   type="primary" if shown == ALL else "secondary")
-    for cell, (schema, names) in zip(tabs[1:], schemas.items()):
-        cell.button(f"{schema} ({len(names)})", on_click=_show_schema, args=(schema,), key=f"schema_{schema}",
-                    type="primary" if shown == schema else "secondary", help=f"Show only the {len(names)} table(s) of {schema}.")
-
-    scope = "" if shown == ALL else f" in {shown}"
-    b1, b2, b3, b4 = st.columns(4)
-    b1.button(f"Select all{scope}", on_click=_select_all, args=(visible,), key="select_all")
-    b2.button(f"Clear{scope}", on_click=_clear_all, args=(visible,), key="clear_all")
+    b1, b2, b3, b4 = st.columns([1.2, 0.9, 1.5, 2])
+    b1.button("Select all", on_click=_select_all, args=(ctx.names,))
+    b2.button("Clear", on_click=_clear_all, args=(ctx.names,))
     b3.button("Masters only", on_click=_select_masters, args=(ctx.ms, ctx.names),
-              help="Every table except the large history tables (all schemas).")
+              help="Every table except the large history tables.")
     b4.button("Add required tables", on_click=_add_required, args=(ctx,),
               help="Also select the tables that your selection depends on and that are not migrated yet.")
-    hidden = [n for n in ctx.names if n not in visible]
-    for n in visible:                                       # a table that was hidden comes back with the choice it had
-        if n in ss.get("_hidden", set()):
-            ss[f"sel_{n}"] = ss.get("_picked", {}).get(n, False)
-    st.caption(f"Showing {len(visible)} of {len(ctx.names)} tables." + (f" {len([n for n in hidden if ss.get('_picked', {}).get(n, ss.get(f'sel_{n}'))])} ticked table(s) are hidden by this filter." if hidden else ""))
 
-    widths = [0.45, 0.45, 2.7, 1.9, 1.9, 1.2, 1.2, 2.5]            # the mapping page shows source -> target
-    with st.container(height=480):                                  # scrolls inside, so the page does not grow
+    widths = [0.5, 0.5, 3.1, 2.3, 2.2, 1.4, 1.4]                    # the mapping page shows source -> target
+    with st.container(height=360):                                  # scrolls inside, so the page does not grow
         header = st.columns(widths)
-        for cell, label in zip(header, ["", "#", "Table", "Needs", "Status", "In source", "In target", "How it loads"]):
+        for cell, label in zip(header, ["", "#", "Table", "Needs", "Status", "In source", "In target"]):
             cell.markdown(f"<span style='font-size:.72rem;letter-spacing:.07em;text-transform:uppercase;"
                           f"font-weight:700;color:#64748b'>{label}</span>", unsafe_allow_html=True)
-        for row in (r for r in services.mapping_table_rows(ctx.ms, ctx.status) if r["name"] in visible):
+        for row in services.mapping_table_rows(ctx.ms, ctx.status):
             cells = st.columns(widths)
             cells[0].checkbox(f"select {row['name']}", key=f"sel_{row['name']}", label_visibility="collapsed")
             cells[1].write(row["order"])
@@ -146,25 +87,12 @@ def _dev_chooser(ctx) -> list[str]:
             source_rows, target_rows = _row_counts(ctx, row)
             cells[5].write(source_rows)
             cells[6].write(target_rows)
-            allowed = lm.allowed_methods(ctx.ms.tables[row["name"]])
-            if len(allowed) > 1 and st.session_state.get(f"sel_{row['name']}"):
-                cells[7].selectbox("How it loads", allowed, key=f"method_{row['name']}", label_visibility="collapsed",
-                                   format_func=lambda x: SHORT[x], help="\n\n".join(f"{SHORT[m]}: {lm.METHOD_TEXT[m]}" for m in allowed))
-            else:
-                why = lm.upsert_problem(ctx.ms.tables[row["name"]]) if len(allowed) == 1 and allowed[0] == lm.FIRST_LOAD else None
-                cells[7].caption(SHORT[allowed[0]] + ("  ·  tick to choose" if len(allowed) > 1 else ""),
-                                 help=f"No update option for this table: {why}." if why else None)
 
-    picked = ss.setdefault("_picked", {})
-    for n in visible:                                      # remember what is ticked, for when a filter hides the table
-        picked[n] = bool(ss.get(f"sel_{n}"))
-    ss["_hidden"] = set(hidden)
     st.caption("In source / In target: the rows in the two databases right now (counted again every few minutes; "
                "\"Check again\" below recounts). A table can load a different number than the source holds: repeated keys are "
                "merged, rows without a master are held back, and some tables are grouped or add rows.")
     selected = selected_tables(ctx)
     errors = validate_selection(selected, ctx.ms.tables, ctx.completed) if selected else []
-    errors += lm.validate_choices(ctx.ms, chosen_methods(ctx), selected)
     if not selected:
         st.info("Select at least one table.")
     elif errors:
@@ -223,18 +151,8 @@ def _plan_panel(ctx) -> None:
 def _start_card(ctx, selected: set[str], errors: list[str]) -> None:
     ss = st.session_state
     ms, names, info = ctx.ms, ctx.names, ctx.info
-    methods = chosen_methods(ctx) if ctx.dev else {}
     with st.container(border=True):
-        st.markdown('<span id="start-card"></span>', unsafe_allow_html=True)        # lets the page keep this card in view
         st.markdown("#### Start")
-        acknowledged = True
-        if methods:                                                                 # a table is changed in place: say so, and ask
-            st.markdown("**This run changes tables that are already loaded**")
-            for name, method in sorted(methods.items()):
-                st.markdown(f"- **{name}**: {lm.METHOD_TEXT[method].lower()}  \n  <small>{lm.METHOD_WARNING[method]}</small>",
-                            unsafe_allow_html=True)
-            sig = "|".join(f"{n}={m}" for n, m in sorted(methods.items()))        # a new choice asks again
-            acknowledged = st.checkbox("I have checked this and want it", key=f"ack_{abs(hash(sig))}")
         if ctx.dev and REHEARSAL_ENABLED:
             mode_label = st.radio("Mode", ["Rehearsal (keeps nothing)", "Real migration"], key="mode", horizontal=True)
             real = mode_label.startswith("Real")
@@ -295,8 +213,6 @@ def _start_card(ctx, selected: set[str], errors: list[str]) -> None:
             blockers.append("Fix the selection errors on the left.")
         if range_problem:
             blockers.append(range_problem)
-        if methods and not acknowledged:
-            blockers.append("Tick 'I have checked this and want it' for the tables above.")
         if real and typed != info.get("target_database", None):
             blockers.append("Type the exact target database name.")
         if real and ctx.status_error:
@@ -315,11 +231,11 @@ def _start_card(ctx, selected: set[str], errors: list[str]) -> None:
             progress_path = services.new_progress_path()
             command = services.build_run_command(tables, "real" if real else "rehearsal", typed if real else None,
                                                  start_dt, end_dt, days, max_windows, resume,
-                                                 progress_file=progress_path, methods=methods)
+                                                 progress_file=progress_path)
             process, out_path = services.launch_run(command, ss.conn_settings)
             ss.update(run_options={"mode": "real" if real else "rehearsal", "tables": tables,
                                    "start": start_dt, "end": end_dt, "days": days, "max_windows": max_windows,
-                                   "resume": resume, "methods": methods, "continue": not ctx.dev, "skipped": {} if ctx.dev else ctx.skipped},
+                                   "resume": resume, "continue": not ctx.dev, "skipped": {} if ctx.dev else ctx.skipped},
                       package=None, package_key=None, proc=process, launch_out=out_path,
                       progress_path=str(progress_path), run_mode="real" if real else "rehearsal", was_active=True,
                       started_ts=datetime.now().timestamp())

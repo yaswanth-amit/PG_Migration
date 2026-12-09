@@ -27,8 +27,6 @@ It is a plain copy with column mapping and lookups, plus a merge of repeated key
 Needs: Windows, Python 3.11 or newer, and the Microsoft ODBC Driver 17 or 18 for SQL Server (the page warns if it is missing).
 No internet on the PC? Put the package files in a folder `wheels` next to the batch file and it installs from there.
 
-*Changing the code? Start with the [developer guide](docs/DEVELOPER_GUIDE.md).*
-
 *Diagrams are Mermaid. They show on GitHub and in the VS Code markdown preview.*
 
 ---

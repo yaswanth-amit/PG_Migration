@@ -428,7 +428,7 @@ def test_shift_time_uses_the_source_value_else_the_shift_times_of_shift_details(
     from datetime import datetime as dt
     from pipeline.lookups import LookupUse
     from pipeline.mapping_config import ColumnRule
-    from pipeline.shifts import _rule_shift_time
+    from pipeline.transform import _rule_shift_time
 
     frames = {
         "from_time": pl.DataFrame({"shift_name": ["FIRST", "THIRD"], "from_time": [dt(1900, 1, 1, 6), dt(2023, 7, 27, 22)]}),

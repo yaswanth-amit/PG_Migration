@@ -13,14 +13,11 @@ from pathlib import Path
 import polars as pl
 
 from pipeline import batching
-from pipeline import load_methods as lm
-from pipeline import upsert as up
 from pipeline import extract as ex
 from pipeline import load as ld
 from pipeline import maxtime as mt
 from pipeline.down_aggregate import DownAggregate
 from pipeline import tracking
-from pipeline.final_steps import StepOutcome, run_final_steps
 from pipeline.log_setup import get_logger, log_context, setup_logging
 from pipeline.lookups import LookupCache
 from pipeline.merge_duplicates import merge_config, merge_rows
@@ -53,7 +50,6 @@ class RunOptions:
     report_dir : Path = ld.REPORT_DIR
     note : str | None = None
     progress : object | None = None         # a progress.ProgressReporter; None = no live progress file
-    methods : dict[str, str] = field(default_factory=dict)   # table -> load method (pipeline.load_methods); missing = the table's default
 
 
 @dataclass
@@ -76,7 +72,6 @@ class RunResult:
     mode : str
     status : str
     outcomes : list[TableOutcome] = field(default_factory=list)
-    final_steps : list[StepOutcome] = field(default_factory=list)    # SQL steps that run after every table (config/final_steps)
 
 
 def safe_error(error : BaseException) -> str:
@@ -177,7 +172,6 @@ def _results(batches , m : TableMapping , ctx : TransformContext , counters : di
         merge = {**merge, "key": [k for k in merge["key"] if k not in ctx.default_filled]}
     held : list[TransformResult] = []            # a table with target.merge: repeats of a key can sit in different chunks
     counters.setdefault("merged", 0)
-    counters.setdefault("split", 0)             # rows added by target.split_by_shift (a batch cut into parts)
     try:
         iterator = iter(batches)
         while True:
@@ -188,9 +182,7 @@ def _results(batches , m : TableMapping , ctx : TransformContext , counters : di
                 break
             counters["read"] += batch.height
             progress.table_stage(m.name, "transform")
-            transformed = transform_batch(batch, m, ctx)
-            counters["split"] += getattr(transformed, "split_extra", 0)
-            result = seen.filter(transformed)
+            result = seen.filter(transform_batch(batch, m, ctx))
             if result.exceptions.height:
                 exception_frames.append(result.exceptions)
             if on_batch is not None:
@@ -216,12 +208,11 @@ def _results(batches , m : TableMapping , ctx : TransformContext , counters : di
 
 
 def _check_nothing_vanished(m : TableMapping , read : int , loaded : int , exceptions : int , where : str ,
-                            merged : int = 0 , split : int = 0) -> None:
+                            merged : int = 0) -> None:
     """A row may only be missing from the target when it is listed as an exception, or was merged into another row
     of the same key (target.merge: its values are inside that row)."""
     if (m.raw.get("source") or {}).get("group_by"):
         return                                   # a grouped table has fewer rows than its source by design
-    read += split                                # target.split_by_shift: a batch cut into parts gives more rows than were read
     if loaded > read:
         raise ValueError(f"{where}: loaded {loaded} rows but only read {read}.")
     if read - merged != loaded and exceptions == 0:
@@ -231,7 +222,7 @@ def _check_nothing_vanished(m : TableMapping , read : int , loaded : int , excep
 
 
 def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn , tracker=None ,
-                  source_db : str = "" , target_db : str = "" , final_steps=None) -> RunResult:
+                  source_db : str = "" , target_db : str = "") -> RunResult:
     if options.mode not in tracking.RUN_MODES:
         raise ValueError(f"mode must be one of {tracking.RUN_MODES}, not '{options.mode}'")
 
@@ -240,7 +231,6 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
 
     selected = set(options.tables) if options.tables else set(ms.tables)
     errors = validate_selection(selected, ms.tables, tracker.completed_tables())
-    errors += lm.validate_choices(ms, options.methods, selected)     # a wrong method is refused here, whatever started the run
     if errors:
         raise SelectionError(errors)
     order = plan_run(selected, ms.load_order)
@@ -258,7 +248,6 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
         tracker.plan_table(run_id, name, f"{ld.target_schema_name(ms.tables[name])}.{ms.tables[name].tgt_table}")
 
     outcomes : list[TableOutcome] = []
-    step_outcomes : list[StepOutcome] = []
     failed : set[str] = set()
     load_time = datetime.now()
 
@@ -332,12 +321,7 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
                     if "batching" in m.raw:
                         _run_window_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real)
                     else:
-                        method = lm.method_for(ms, name, options.methods)
-                        if method == lm.UPSERT and lm.upsert_problem(m) is not None:      # after the source adaptation
-                            raise ValueError(f"the upsert is not possible: {lm.upsert_problem(m)}")
-                        if method != lm.FIRST_LOAD:
-                            log.info("load method: %s (match key: %s)", method, ", ".join(lm.match_columns(m)))
-                        _run_plain_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real, method)
+                        _run_plain_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real)
 
                     cache.forget(name)
                     outcome.status = tracking.status_for(outcome.rows_excepted)
@@ -354,13 +338,6 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
                     log.error("failed: %s", outcome.error)
                     log.debug("stack (no values): %s", "".join(traceback.format_tb(e.__traceback__)))
                 outcome.seconds = (datetime.now() - started).total_seconds()
-
-        # the final steps run last, on the data the tables above have just loaded
-        steps = final_steps or []                 # the caller passes final_steps.load_final_steps()
-        if steps:
-            progress.phase("final steps")
-            done = set(tracker.completed_tables()) | {o.name for o in outcomes if o.status in ("completed", "completed_with_exceptions")}
-            step_outcomes = run_final_steps(tgt_conn, steps, done, real, log, safe_error)
     except KeyboardInterrupt:
         tracker.finish_run(run_id, "cancelled")
         progress.finish_run("cancelled")
@@ -377,7 +354,7 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
             tgt_conn.rollback()                   # a rehearsal never keeps anything
             log.info("rehearsal rolled back: nothing was kept")
 
-    if any(o.status in ("failed", "blocked") for o in outcomes) or any(s.status == "failed" for s in step_outcomes):
+    if any(o.status in ("failed", "blocked") for o in outcomes):
         status = "failed"
     elif any(o.rows_excepted for o in outcomes):
         status = "completed_with_exceptions"
@@ -386,12 +363,12 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
     tracker.finish_run(run_id, status)
     progress.finish_run(status)
     log.info("run finished: %s", status)
-    return RunResult(run_id=run_id, mode=options.mode, status=status, outcomes=outcomes, final_steps=step_outcomes)
+    return RunResult(run_id=run_id, mode=options.mode, status=status, outcomes=outcomes)
 
 
 # ----------------------------------------------------------------------------- one table
 
-def _run_plain_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker , run_id , log , real , method=lm.FIRST_LOAD):
+def _run_plain_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker , run_id , log , real):
     counters = {"read": 0}
     exception_frames : list[pl.DataFrame] = []
     progress = options.progress if options.progress is not None else NULL_PROGRESS
@@ -404,32 +381,19 @@ def _run_plain_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker
         tracking.write_table_result(conn, run_id, m.name, counters["read"], summary.rows_loaded,
                                     summary.rows_with_exceptions, summary.lookup_misses or ctx_misses(m, ctx))
 
-    upsert = method == lm.UPSERT
     if real:
-        if upsert:
-            summary = up.load_table_upsert(tgt_conn, m, ctx, results, report_dir=options.report_dir,
-                                           before_commit=record_in_transaction)
-        else:
-            summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
-                                    before_commit=record_in_transaction)
+        summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
+                                before_commit=record_in_transaction)
     else:
         with tgt_conn.transaction():              # a savepoint inside the rehearsal transaction
-            if upsert:
-                summary = up.load_table_upsert(tgt_conn, m, ctx, results, report_dir=options.report_dir,
-                                               rehearse=True, manage_transaction=False)
-            else:
-                summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
-                                        rehearse=True, manage_transaction=False)
-    if upsert:
-        log.info("upsert: %d new, %d updated, %d unchanged", summary.rows_inserted, summary.rows_updated, summary.rows_unchanged)
+            summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
+                                    rehearse=True, manage_transaction=False)
 
     progress.table_stage(m.name, "record")
     _check_nothing_vanished(m, counters["read"], summary.rows_loaded, summary.rows_with_exceptions, m.name,
-                            counters.get("merged", 0), counters.get("split", 0))
+                            counters.get("merged", 0))
     if counters.get("merged"):
         log.info("%d rows were merged into another row of the same key", counters["merged"])
-    if counters.get("split"):
-        log.info("%d rows were added by cutting batches at the shift boundaries", counters["split"])
 
     outcome.rows_read, outcome.rows_loaded = counters["read"], summary.rows_loaded
     outcome.rows_excepted = summary.rows_with_exceptions
@@ -640,7 +604,7 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
                 if counters["read"] != rows_expected:
                     raise ValueError(f"window {number}: read {counters['read']} rows but the source counts {rows_expected}.")
                 _check_nothing_vanished(m, counters["read"], summary.rows_loaded,
-                                        summary.rows_with_exceptions, f"window {number}", counters.get("merged", 0), counters.get("split", 0))
+                                        summary.rows_with_exceptions, f"window {number}", counters.get("merged", 0))
             except Exception as e:                 # noqa: BLE001 - record which window failed, then stop the table
                 tracker.fail_window(run_id, m.name, number, safe_error(e))
                 log.error("window %s failed: %s", window_label, safe_error(e))

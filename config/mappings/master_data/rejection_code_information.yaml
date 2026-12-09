@@ -14,11 +14,6 @@ target:
   primary_key: [rejection_number]   # has default sequence rejection_code_information_rejection_number_seq, but the source value is supplied
   unique: []
 
-# The key for 'Update changed rows and add new ones' (a later run): the source's own identifier, as it is written in the target.
-# A run is refused, with nothing changed, when the data or the target repeats a key or has no value in it. To be reviewed by the team.
-load:
-  match: [rejection_number]
-
 columns:
   - {dst: rejection_number,                  src: rejectionno,          rule: copy}   # int NN          -> integer NN (primary key, source value kept)
   - {dst: rejection_id,                      src: rejectionid,          rule: copy}   # nvarchar(50) NN -> text NN

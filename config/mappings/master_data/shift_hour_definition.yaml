@@ -16,11 +16,6 @@ target:
 
 depends_on: [shift_details]
 
-# The key for 'Update changed rows and add new ones' (a later run): the source's own identifier, as it is written in the target.
-# A run is refused, with nothing changed, when the data or the target repeats a key or has no value in it. To be reviewed by the team.
-load:
-  match: [shift_id, hour_id]
-
 columns:
   - {dst: shift_id,   src: ShiftID,   rule: copy}                                    # int NN         -> integer
   - {dst: shift_name, src: null,      rule: lookup, table: shift_details, match: {shift_id: ShiftID}, return: shift_name}   # not in the source; taken from shift_details by shift_id; no match stays NULL

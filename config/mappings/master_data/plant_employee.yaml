@@ -16,11 +16,6 @@ target:
 
 depends_on: [plant_information, employee_information]
 
-# The key for 'Update changed rows and add new ones' (a later run): the source's own identifier, as it is written in the target.
-# A run is refused, with nothing changed, when the data or the target repeats a key or has no value in it. To be reviewed by the team.
-load:
-  match: [plant_iot_id, employee_iot_id, from_time]
-
 columns:
   - {dst: plant_iot_id,    src: PlantID,    rule: lookup, table: plant_information,    match: {plant_id: PlantID},       return: iot_id}   # nvarchar(50) NN -> integer NN
   - {dst: employee_iot_id, src: EmployeeID, rule: lookup, table: employee_information, match: {employee_id: EmployeeID}, on_miss: drop, return: iot_id}   # nvarchar(50) -> integer; a row whose employee is not in employee_information is NOT migrated (owner's decision 2026-12-03); it is listed as dropped_no_parent

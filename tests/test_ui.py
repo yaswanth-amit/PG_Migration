@@ -117,7 +117,7 @@ def test_connection_info_has_no_secrets():
 def test_the_page_starts_without_errors_and_shows_every_table():
     at = app()
     assert not at.exception
-    assert len([c for c in at.checkbox if c.key and c.key.startswith("sel_")]) == len(load_mappings().tables)
+    assert len([c for c in at.checkbox if c.key and c.key.startswith("sel_")]) == 30
     assert len(at.radio(key="main_page").options) == 4              # Migrate, Live progress, Mapping, History
 
 

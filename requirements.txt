@@ -1,6 +1,6 @@
 # TPM migration v1: packages to run the page (start_migration.bat installs these into ./venv)
 # Tested with Python 3.13 and these versions. Python 3.11 or newer is needed.
-polars[rtcompat]>=2.1,<3
+polars>=2.1,<3
 pandas>=3.0,<4
 pyarrow>=20
 pyodbc>=5.2,<6

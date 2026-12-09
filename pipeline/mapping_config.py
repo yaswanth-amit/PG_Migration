@@ -1,4 +1,3 @@
-"""Reads the mapping YAML files in config/mappings into TableMapping / ColumnRule objects and checks them."""
 from dataclasses import dataclass, field
 from pathlib import Path
 import yaml
@@ -158,14 +157,9 @@ def validate_mapping(m : TableMapping , known_tables : set[str]) -> list[str]:
         if col.rule == "lookup" and col.params.get("on_miss", "null") not in ("null", "drop"):
             errors.append(f"{where}: on_miss must be 'null' or 'drop', not '{col.params.get('on_miss')}'.")
 
-        if col.rule == "lookup" and col.params.get("drop_null_key") and col.params.get("on_miss") != "drop":
-            errors.append(f"{where}: drop_null_key needs on_miss: drop.")
-
         if col.rule == "lookup" and col.params.get("on_miss") == "drop" and "predefined_match" in col.params:
             errors.append(f"{where}: on_miss: drop cannot be combined with predefined_match.")
 
-    from pipeline.load_methods import validate_load_block
-    errors.extend(validate_load_block(m))
     return errors
 
 

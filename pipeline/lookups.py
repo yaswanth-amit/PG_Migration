@@ -1,4 +1,3 @@
-"""Lookup cache: reads a target table once (for example machine_information) so a natural key can be turned into its iot_id."""
 from dataclasses import dataclass
 
 import polars as pl

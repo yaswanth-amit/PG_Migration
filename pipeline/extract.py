@@ -1,4 +1,3 @@
-"""Step 1 of 3, EXTRACT: builds the SELECT of the mapped source columns and reads them in chunks (plain tables or date windows)."""
 import polars as pl
 from datetime import datetime, timedelta
 from typing import Iterator, Sequence
@@ -99,18 +98,6 @@ def _from_sql(m : TableMapping) -> str:
     return f"{_source_table_sql(m)} AS a{_join_sql(m)}"
 
 
-def _with_source_filter(m : TableMapping , where : str | None) -> str | None:
-    """Adds the optional fixed row condition of the mapping (key source.filter, a SQL condition written in the mapping
-    file, never user input) to the batch condition. It applies to every read of the source: the data, the row count and
-    the date range, so a table that is split over several targets counts only its own rows. A child column of a joined
-    table is written a.<column>."""
-    fixed = (m.raw.get("source") or {}).get("filter")
-    if not fixed:
-        return where
-    fixed = f"({str(fixed).strip()})"
-    return f"{fixed} AND ({where})" if where else fixed
-
-
 def _select_column(name : str , joined : bool) -> str:
     """One column of the SELECT. With a join every child column is qualified (both tables have an ID)."""
     if name.partition(".")[1] and name.partition(".")[0].isidentifier():
@@ -132,7 +119,6 @@ def build_select_sql(m : TableMapping , where : str | None = None , ordered : bo
     cols_sql = ", ".join(columns) if columns else "*"
     sql = f"SELECT {cols_sql} FROM {_from_sql(m)}"
 
-    where = _with_source_filter(m, where)
     if where:
         sql += f" WHERE {where}"
 
@@ -209,7 +195,6 @@ def extract_batches(conn , m : TableMapping , where : str | None = None , params
 
 def count_source_rows(conn , m : TableMapping , where : str | None = None , params : Sequence = ()) -> int:
     sql = f"SELECT COUNT(*) FROM {_from_sql(m)}"
-    where = _with_source_filter(m, where)
     if where:
         sql += f" WHERE {where}"
 
@@ -249,9 +234,6 @@ def generate_windows(start : datetime | None , end : datetime | None , days : in
 def source_time_range(conn , m : TableMapping , column : str) -> tuple[datetime | None, datetime | None]:
     """Smallest and largest value of the window column in the source (None, None for an empty table)."""
     sql = f"SELECT MIN({quote_ident(column)}), MAX({quote_ident(column)}) FROM {_from_sql(m)}"
-    fixed = _with_source_filter(m, None)
-    if fixed:
-        sql += f" WHERE {fixed}"
     cursor = conn.cursor()
     try:
         cursor.execute(sql)

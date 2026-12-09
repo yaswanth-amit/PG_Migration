@@ -1,4 +1,3 @@
-"""Step 3 of 3, LOAD: writes the transformed rows to PostgreSQL with COPY inside a transaction, and the exceptions report."""
 import re
 import time
 from dataclasses import dataclass, field
@@ -26,9 +25,6 @@ class LoadSummary:
     table : str
     rows_loaded : int = 0
     rows_deleted : int = 0               # window loads: rows of an earlier attempt that were removed first
-    rows_inserted : int = 0              # upsert: keys that were new
-    rows_updated : int = 0               # upsert: existing keys whose data changed
-    rows_unchanged : int = 0             # upsert: existing keys with the same data (nothing written)
     rows_with_exceptions : int = 0
     lookup_misses : dict[str, int] = field(default_factory=dict)
     seconds : float = 0.0

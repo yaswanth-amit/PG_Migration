@@ -6,20 +6,17 @@
   python main.py run  --tables all --mode real --confirm-target <target db name>   real migration
 
 Exit codes: 0 finished, 1 a table failed, 2 bad request (selection, options, missing confirmation),
-3 the migration tracking schema is missing in the target database,
-4 another migration run already holds the lock for this target database.
+3 the migration tracking schema is missing in the target database.
 """
 import argparse
 import sys
-from contextlib import ExitStack
 from datetime import datetime, time
 
-from pipeline.final_steps import load_final_steps
 from pipeline.mapping_config import MappingSet, load_mappings
 from pipeline.planner import plan_run, validate_selection, dependents
 from pipeline.runner import RunOptions, SelectionError, run_migration
 
-EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_NO_TRACKING_SCHEMA, EXIT_ALREADY_RUNNING = 0, 1, 2, 3, 4
+EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_NO_TRACKING_SCHEMA = 0, 1, 2, 3
 REHEARSAL_DEFAULT_WINDOWS = 2
 
 
@@ -66,28 +63,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--batch-size", type=int, default=50_000)
     run.add_argument("--progress-file", default=None,
                      help="write live progress (names, counts, stages) to this JSON file; the web page reads it")
-    run.add_argument("--experiment", default=None,
-                     help="REHEARSAL only: a file of changed columns for one table (saved by the Schema Mapping page); "
-                          "the reviewed mapping is not changed")
-    run.add_argument("--method", action="append", default=[], metavar="TABLE=METHOD",
-                     help="how a table is loaded again: first_load (default), upsert (update changed rows, add new ones; only "
-                          "tables whose mapping has a match key) or window (the only method of a windowed table). Repeat per table.")
     run.add_argument("--no-tracking", action="store_true",
                      help="rehearsal only: do not write to the migration schema")
     return parser
-
-
-def parse_methods(items : list[str]) -> dict[str, str]:
-    """--method TABLE=METHOD (repeated) -> {table: method}. Whether the method is allowed for the table is checked by the runner."""
-    chosen : dict[str, str] = {}
-    for item in items or []:
-        table, sep, method = item.partition("=")
-        if not sep or not table.strip() or not method.strip():
-            raise ValueError(f"--method must look like TABLE=METHOD, not '{item}'")
-        if table.strip() in chosen:
-            raise ValueError(f"--method is given twice for '{table.strip()}'")
-        chosen[table.strip()] = method.strip()
-    return chosen
 
 
 def options_from_args(args : argparse.Namespace) -> RunOptions:
@@ -112,7 +90,7 @@ def options_from_args(args : argparse.Namespace) -> RunOptions:
 
     return RunOptions(tables=parse_tables(args.tables), mode=args.mode, batch_size=args.batch_size,
                       days=args.days, start=args.start, end=end, resume=not args.no_resume,
-                      max_windows=max_windows, progress=progress, methods=parse_methods(args.method))
+                      max_windows=max_windows, progress=progress)
 
 
 # ----------------------------------------------------------------------------- commands
@@ -145,11 +123,6 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
 
     # Cheap checks first: nothing below opens a connection until the request is known to be valid.
     selected = set(options.tables) if options.tables else set(ms.tables)
-    from pipeline.load_methods import validate_choices
-    for error in validate_choices(ms, options.methods, selected):
-        print("ERROR:", error)
-    if validate_choices(ms, options.methods, selected):
-        return EXIT_BAD_REQUEST
     if args.mode == "real" and args.no_tracking:
         print("ERROR: a real run must be tracked; --no-tracking is for rehearsals only.")
         return EXIT_BAD_REQUEST
@@ -167,17 +140,7 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
     import psycopg
     from pipeline.tracking import NullTracker, Tracker
 
-    from pipeline.run_lock import RunInProgressError, run_lock
-
-    with ExitStack() as stack:
-        try:                                              # first: one run at a time, before any work
-            stack.enter_context(run_lock())
-        except RunInProgressError as e:
-            print("ERROR:", e)
-            return EXIT_ALREADY_RUNNING
-        src = stack.enter_context(source_connection())
-        tgt = stack.enter_context(target_connection())
-        tracking_conn = stack.enter_context(target_connection(application_name="tpm-migration-tracker"))
+    with source_connection() as src, target_connection() as tgt, target_connection() as tracking_conn:
         if args.no_tracking:
             tracker = NullTracker()
         else:
@@ -191,8 +154,7 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
                 return EXIT_NO_TRACKING_SCHEMA
 
         try:
-            result = run_migration(ms, options, src, tgt, tracker, source_db=source_db, target_db=target_db,
-                                   final_steps=load_final_steps())
+            result = run_migration(ms, options, src, tgt, tracker, source_db=source_db, target_db=target_db)
         except SelectionError as e:
             for error in e.errors:
                 print("ERROR:", error)
@@ -252,23 +214,6 @@ def main(argv : list[str] | None = None) -> int:
     if args.command == "plan":
         migrated = {n.strip() for n in args.migrated.split(",") if n.strip()}
         return cmd_plan(ms, parse_tables(args.tables), migrated)
-    if args.experiment:
-        if args.mode != "rehearsal":
-            print("ERROR: a mapping changed on the page can only be rehearsed; a real run uses the reviewed mappings.")
-            return EXIT_BAD_REQUEST
-        from pipeline.experiment import apply_experiment, load_experiment
-        try:
-            data = load_experiment(args.experiment)
-        except (OSError, ValueError) as e:
-            print("ERROR:", e)
-            return EXIT_BAD_REQUEST
-        errors = apply_experiment(ms, data)
-        if errors:
-            for error in errors:
-                print("ERROR:", error)
-            return EXIT_BAD_REQUEST
-        print(f"EXPERIMENT: table '{data['table']}' uses columns changed by {data.get('saved_by') or 'a developer'} "
-              f"({data.get('saved_at')}); this is NOT the reviewed mapping. Rehearsal only.")
     try:
         return cmd_run(ms, args)
     except ValueError as e:

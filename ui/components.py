@@ -238,26 +238,9 @@ def table_rows(snapshot : dict) -> str:
 # ----------------------------------------------------------------------------- the three screens: sign in, connect, main
 CSS_SCREENS = """
 <style>
+[data-testid="stSidebar"],[data-testid="stSidebarCollapsedControl"],[data-testid="collapsedControl"]{display:none}
 .stAppDeployButton,[data-testid="stAppDeployButton"]{display:none}
-.block-container{padding-top:3.6rem !important;max-width:1680px !important;padding-left:2.4rem;padding-right:2.4rem}
-/* side bar: the pages as large items under each other */
-[data-testid="stSidebar"]{min-width:280px}
-[data-testid="stSidebar"] .nav-name{font-size:1.2rem;font-weight:800;letter-spacing:-.01em;margin-bottom:6px}
-[data-testid="stSidebar"] .nav-who{display:inline-block;background:var(--ac);color:#fff;border-radius:999px;padding:2px 12px;font-size:.74rem;font-weight:700}
-[data-testid="stSidebar"] .nav-label{margin:18px 0 6px;color:var(--mut);font-size:.7rem;text-transform:uppercase;letter-spacing:.08em;font-weight:700}
-[data-testid="stSidebar"] .nav-db{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin-bottom:6px;font-size:.84rem;overflow-wrap:anywhere}
-[data-testid="stSidebar"] .nav-db b{display:block;color:var(--mut);font-size:.66rem;text-transform:uppercase;letter-spacing:.07em}
-[data-testid="stSidebar"] .nav-run{margin:10px 0 6px;color:var(--ac);font-weight:700;font-size:.85rem}
-[data-testid="stSidebar"] div[role="radiogroup"]{gap:6px}
-[data-testid="stSidebar"] div[role="radiogroup"]>label{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card);cursor:pointer;transition:background .15s,border-color .15s}
-[data-testid="stSidebar"] div[role="radiogroup"]>label:hover{border-color:var(--ac)}
-[data-testid="stSidebar"] div[role="radiogroup"]>label:has(input:checked){background:linear-gradient(90deg,rgba(79,70,229,.30),rgba(6,182,212,.20));border-color:var(--ac)}
-[data-testid="stSidebar"] div[role="radiogroup"]>label>div:first-child{display:none}
-[data-testid="stSidebar"] div[role="radiogroup"] p{font-size:1.02rem;font-weight:700}
-/* the Start card stays in view while a long table list is scrolled */
-[data-testid="stColumn"]:has(#start-card),[data-testid="column"]:has(#start-card){position:sticky;top:3.8rem;align-self:flex-start}
-/* buttons fill their column and are easy to hit */
-div.stButton>button,div.stDownloadButton>button{width:100%;min-height:46px;font-weight:600}
+.block-container{padding-top:3.6rem !important}
 .topbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 18px;border-radius:14px;color:#fff;background:linear-gradient(120deg,#312e81 0%,#4f46e5 55%,#06b6d4 100%);box-shadow:0 6px 18px rgba(79,70,229,.22)}
 .topbar .name{font-size:1.15rem;font-weight:800;letter-spacing:-.01em}
 .topbar .who{background:rgba(255,255,255,.2);border:1px solid rgba(255,255,255,.35);border-radius:999px;padding:3px 12px;font-size:.78rem;font-weight:700}
