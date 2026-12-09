@@ -1,0 +1,55 @@
+# Mapping: dbo.ParameterDetailsLog (SQL Server) -> focas_core.program_change_logs (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-08 against TPM_PGSQL (source, 1 row) and the testing Postgres tpm_baseline_qa (target, 0 rows).
+# Why this source: no source table has the target's name. ParameterDetailsLog is the only source table with the same columns
+#   (PreviousData, ChangedData, ChangedAt, ChangedBy). ProgramHistory and MachineProgramTransferDetails were checked too: they have
+#   none of these columns and are empty.
+# What the source holds: ParameterID is the program (for example 'O5588()'), PreviousData / ChangedData are the program text
+#   before and after an edit (HTML markup included), ChangedBy is '' in the one row.
+# The live function focas_core.upsert_program_change_logs writes this table: it looks the machine up in machine_information by
+#   machine_id (an unknown machine is refused) and skips a row whose (machine, program_no, previous_data, changed_data) is already
+#   stored (IS NOT DISTINCT FROM). The migration does the same with on_miss: drop and a dedupe key.
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: ParameterDetailsLog
+  natural_key: [MachineID, ParameterID, ChangedAt]
+
+target:
+  schema: focas_core
+  table: program_change_logs
+  primary_key: [id]                      # bigint from sequence program_change_logs_id_seq; the source IDD is not migrated
+  unique: []                             # no unique constraint on the table
+  dedupe: [[machine_iot_id, program_no, previous_data, changed_data]]   # like the live function: a repeat is listed as duplicate_key
+
+depends_on: [machine_information]
+
+columns:
+  - {dst: machine_iot_id, src: MachineID,    rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # integer NN; an unknown machine is NOT migrated and is listed as dropped_no_parent (the live function refuses it too); a NULL MachineID is listed as null_in_not_null_column
+  - {dst: program_no,     src: ParameterID,  rule: copy}    # nvarchar(100) -> text; copied as stored, for example 'O5588()'
+  - {dst: previous_data,  src: PreviousData, rule: copy}    # nvarchar(max) -> text
+  - {dst: changed_data,   src: ChangedData,  rule: copy}    # nvarchar(max) -> text
+  - {dst: changed_at,     src: ChangedAt,    rule: copy}    # datetime -> timestamp
+  - {dst: changed_by,     src: ChangedBy,    rule: copy}    # nvarchar(100) -> text; '' is kept as '' (the live function stores what it is given)
+
+# Target columns not written by this file
+defaults:
+  id: sequence program_change_logs_id_seq
+
+# Source columns with no target
+unmapped_source:
+  - IDD             # source row number; never migrated (ids come from the target sequence)
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "(machine_iot_id, program_no, previous_data, changed_data) is unique"   # dedupe; repeats listed as duplicate_key
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "Source table is ParameterDetailsLog (same columns as the live function's inputs). Proposed 2026-12-08; owner to confirm."
+  - "program_no is copied as stored (e.g. 'O5588()'), not trimmed of the '()'. Owner to confirm what the live screen sends."
+  - "Known difference: the pipeline's dedupe never matches a key with a NULL in it, while the live function treats NULLs as equal.
+     Two identical rows with a NULL previous_data would both load. Not present in TPM_PGSQL (1 row)."

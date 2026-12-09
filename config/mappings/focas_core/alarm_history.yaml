@@ -1,0 +1,73 @@
+# Mapping: dbo.Focas_AlarmHistory (SQL Server) -> focas_core.alarm_history (PostgreSQL)
+# Status: DRAFT - awaiting approval
+# Wave: after master_data (needs machine_information). Conventions: see ../master_data/_conventions.yaml
+#
+# Checked on 2026-12-08 against TPM_PGSQL (source, 149 rows: 148 alarms + 1 operator message with AlarmGroupNo 9999) and the testing
+# Postgres tpm_baseline_qa (target alarm_history 99 rows, operator_message_info 8 rows, both written by the live service).
+# One source table is split over TWO targets on AlarmGroupNo, as the live function focas_core.load_stg_alarms_to_alarm_history does:
+#   alarm_group_no <> 9999 (or NULL)  -> alarm_history            (this file)
+#   alarm_group_no  = 9999            -> operator_message_info    (operator_message_info.yaml)
+# The two filters are exact opposites, so every source row goes to exactly one table (the live function: IS DISTINCT FROM 9999 / = 9999).
+# The live function also inserts only DISTINCT rows and skips a row with a NULL alarm_time; the source has no repeat and no NULL time.
+# The source columns AlarmAxisNo, AlarmTotAxisNo, AlarmGCode, AlarmOtherCode, AlarmMPos, AlarmAPos, EndTime and AckStatus have no
+#   target column (the live function does not carry them either).
+
+source:
+  database: TPM_PGSQL
+  schema: dbo
+  table: Focas_AlarmHistory
+  natural_key: [ID]
+  filter: "a.[AlarmGroupNo] IS NULL OR a.[AlarmGroupNo] <> 9999"   # fixed row condition (source.filter): the alarms, not the operator messages
+
+target:
+  schema: focas_core
+  table: alarm_history
+  primary_key: [id]                      # bigint from sequence alarm_history_id_seq; the source ID is not migrated
+  unique: []                             # no unique constraint
+  dedupe: [[machine_iot_id, alarm_no, alarm_group_no, alarm_msg, alarm_time]]   # like the live SELECT DISTINCT; a repeat is listed as duplicate_key
+
+depends_on: [machine_information]
+
+# Loaded in date windows of 30 days, like the other history tables: a window is deleted and loaded again, so a repeated run
+# creates no duplicates and needs no key. The window is the event time (AlarmTime -> alarm_time); a row without a time is read in its own window.
+batching:
+  strategy: date_window
+  mode: days
+  days: 30
+  column: AlarmTime
+  boundaries: half_open
+  null_window: true
+
+columns:
+  - {dst: machine_iot_id,  src: MachineID,    rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # nvarchar(100) -> integer; an unknown machine is NOT migrated and is listed as dropped_no_parent (the live function refuses it too)
+  - {dst: alarm_no,        src: AlarmNo,      rule: copy}    # bigint -> bigint
+  - {dst: alarm_group_no,  src: AlarmGroupNo, rule: copy}    # bigint -> bigint
+  - {dst: alarm_msg,       src: AlarmMSG,     rule: copy}    # nvarchar(510) -> text
+  - {dst: alarm_time,      src: AlarmTime,    rule: copy}    # datetime -> timestamp
+
+# Target columns not written by this file
+defaults:
+  id: sequence alarm_history_id_seq
+
+# Source columns with no target
+unmapped_source:
+  - ID               # source row number; never migrated (ids come from the target sequence)
+  - AlarmAxisNo
+  - AlarmTotAxisNo
+  - AlarmGCode
+  - AlarmOtherCode
+  - AlarmMPos
+  - AlarmAPos
+  - EndTime
+  - AckStatus
+
+checks:
+  - "machine_iot_id is resolved for every row"            # on_miss: drop - listed as dropped_no_parent, never silent
+  - "rows read (group <> 9999) + rows read by operator_message_info (group = 9999) = rows in the source"
+  - "rows read = rows loaded + exceptions"
+
+decisions:
+  - "Source table Focas_AlarmHistory and the split on AlarmGroupNo = 9999 given by the owner on 2026-12-08, with the live function load_stg_alarms_to_alarm_history."
+  - "A row with a NULL AlarmGroupNo goes to alarm_history (the live function's IS DISTINCT FROM 9999). None in TPM_PGSQL."
+  - "A row with a NULL alarm_time is migrated (the live function skips it). None in TPM_PGSQL. Owner to confirm."
+  - "Known difference: the pipeline's dedupe never matches a key with a NULL in it, the live DISTINCT treats NULLs as equal. None in TPM_PGSQL (149 rows, 149 distinct)."
