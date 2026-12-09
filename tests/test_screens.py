@@ -306,6 +306,51 @@ def test_the_developer_main_screen_has_four_pages_the_table_choice_and_window_op
     assert any(n.key == "days" for n in at.number_input) and any(n.key == "max_windows_real" for n in at.number_input)
 
 
+def test_a_schema_button_only_shows_that_schemas_tables_and_keeps_what_is_ticked(monkeypatch):
+    ms = load_mappings()
+    at = main_app(monkeypatch, ROLE_DEV)
+    schemas = {(m.raw.get("target") or {}).get("schema") for m in ms.tables.values()}
+    assert {b.key[len("schema_"):] for b in at.button if b.key and b.key.startswith("schema_") and b.key != "schema_all"} == schemas
+    own = {n for n, m in ms.tables.items() if m.raw["target"]["schema"] == "focas_core"}
+    at.checkbox(key="sel_customer_information").check().run()                 # ticked while everything is shown
+    at.button(key="schema_focas_core").click().run()
+    shown = {c.key[4:] for c in at.checkbox if c.key and c.key.startswith("sel_")}
+    assert shown == own                                                        # only that schema is listed
+    assert not any(c.value for c in at.checkbox if c.key and c.key.startswith("sel_"))        # and nothing got ticked by the click
+    at.button(key="select_all").click().run()                                  # "Select all in focas_core": the shown ones only
+    assert {c.key[4:] for c in at.checkbox if c.key and c.key.startswith("sel_") and c.value} == own
+    at.button(key="schema_all").click().run()
+    ticked = {c.key[4:] for c in at.checkbox if c.key and c.key.startswith("sel_") and c.value}
+    assert ticked == own | {"customer_information"}                            # the hidden choice came back
+
+
+def test_the_load_method_choice_appears_only_when_ticked_asks_to_confirm_and_resets_when_unticked(monkeypatch):
+    monkeypatch.setattr(services, "fetch_status", lambda: ({}, None))
+    at = main_app(monkeypatch, ROLE_DEV)
+    assert not [s for s in at.selectbox if s.key == "method_customer_information"]          # not ticked: no choice yet
+    at.checkbox(key="sel_customer_information").check().run()
+    method = at.selectbox(key="method_customer_information")
+    assert method.options == ["Once", "Update + add"] and method.value == "first_load"
+    assert not [s for s in at.selectbox if s.key == "method_autodata"]                      # a windowed table has no choice
+    method.select("Update + add").run()
+    assert any("changes tables that are already loaded" in m.value for m in at.markdown)
+    at.text_input(key="confirm_target").set_value("tpm_target").run()
+    assert button(at, "Start migration").disabled                                            # not confirmed yet
+    assert any("I have checked this" in c.label for c in at.checkbox)
+    ack = [c for c in at.checkbox if "I have checked this" in c.label][0]
+    ack.check().run()
+    assert not button(at, "Start migration").disabled
+    at.checkbox(key="sel_customer_information").uncheck().run()                              # unticked: back to the default
+    at.checkbox(key="sel_customer_information").check().run()
+    assert at.selectbox(key="method_customer_information").value == "first_load"
+
+
+def test_the_pages_are_in_the_side_bar(monkeypatch):
+    at = main_app(monkeypatch, ROLE_DEV)
+    assert [r.key for r in at.sidebar.radio] == ["main_page"]
+    assert {"Change connection", "Log out"} <= {b.label for b in at.sidebar.button}
+
+
 def test_the_developer_can_open_mapping_and_history(monkeypatch):
     at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_MAPPING)
     assert not at.exception and any(s.key == "mapping_choice" for s in at.selectbox)
@@ -313,22 +358,52 @@ def test_the_developer_can_open_mapping_and_history(monkeypatch):
     assert not at.exception and any("Past runs" in s.value for s in at.subheader)
 
 
-def test_the_starter_draft_can_be_edited_on_the_mapping_page(monkeypatch):
-    """With both catalogs available, the 'Tables not mapped' tab shows an editor for the draft and no error."""
+def test_a_new_table_can_be_mapped_with_dropdowns_on_the_mapping_page(monkeypatch):
+    """'Map a new table': one row per target column with a source dropdown, a check, and the starter YAML; no error."""
+    from ui.pages.map_columns import MODE_NEW, SKIP
     src = {"dbo.brand_new": {"schema": "dbo", "name": "Brand_New", "rows": 5, "columns": [
-        {"name": "Name", "type": "varchar", "type_text": "varchar(20)", "nullable": False}]}}
+        {"name": "Name", "type": "varchar", "type_text": "varchar(20)", "nullable": False},
+        {"name": "Other", "type": "int", "type_text": "int", "nullable": True}]}}
     tgt = {"public.brand_new": {"schema": "public", "name": "brand_new", "columns": [
-        {"name": "name", "pg_type": "text", "nullable": False, "generated": False, "default": ""}]}}
+        {"name": "name", "pg_type": "text", "nullable": False, "generated": False, "default": ""},
+        {"name": "qty", "pg_type": "integer", "nullable": True, "generated": False, "default": ""}]}}
     monkeypatch.setattr(services, "fetch_source_catalog", lambda: (src, None))
     monkeypatch.setattr(services, "fetch_target_catalog", lambda: (tgt, None))
     monkeypatch.setattr(services, "fetch_target_schemas", lambda ms: ({}, None))
     st.cache_data.clear()
     at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_MAPPING)
     assert not at.exception, at.exception
-    assert any(s.key == "starter_src" for s in at.selectbox)
-    assert any("Change a column or its rule" in m.value for m in at.markdown)
-    assert any("dst: name, src: Name" in c.value for c in at.code)
+    at.radio(key="mc_mode").set_value(MODE_NEW).run()
+    assert not at.exception, at.exception
+    assert any("dst: name, src: Name" in c.value for c in at.code)          # paired by name
+    picks = [s for s in at.selectbox if s.key and "_s_" in s.key]
+    assert len(picks) == 2                                                    # one dropdown per target column
+    qty = next(s for s in picks if s.value == SKIP)
+    qty.select("Other (int)").run()                                           # the person maps qty <- Other
+    assert not at.exception, at.exception
+    assert any("dst: qty, src: Other" in c.value for c in at.code)
     st.cache_data.clear()
+
+
+def test_a_developer_can_change_a_reviewed_mapping_for_a_rehearsal(monkeypatch):
+    """The 'change with dropdowns' section shows for a table once both column lists can be read, without an error."""
+    from pipeline.mapping_config import load_mappings
+    from pipeline.target_schema import TargetColumn
+    ms = load_mappings()
+    name = sorted(ms.tables)[0]
+    m = ms.tables[name]
+    monkeypatch.setattr(services, "fetch_source_columns", lambda mm: (
+        [{"name": c.src, "type": "varchar", "type_text": "varchar(20)", "nullable": True} for c in m.columns if c.src], None))
+    monkeypatch.setattr(services, "fetch_target_columns", lambda mm: ({c.dst: TargetColumn(c.dst, "text", True) for c in m.columns}, None))
+    at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_MAPPING)
+    assert not at.exception, at.exception
+    at.selectbox(key="mapping_choice").select(name).run()
+    assert not at.exception, at.exception
+    keys = {b.key for b in at.button}
+    assert f"rehearse_{name}" in keys                                   # the normal rehearsal
+    at.radio(key="mc_mode").set_value("Change a table that is already mapped").run()
+    assert not at.exception, at.exception
+    assert any(s.key and "_s_" in s.key for s in at.selectbox)              # a dropdown per target column
 
 
 def test_the_run_environment_carries_the_settings_only_when_given():

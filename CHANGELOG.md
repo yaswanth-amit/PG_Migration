@@ -2,6 +2,31 @@
 
 ## 1.1.0 (in progress, not released)
 
+**Page layout**
+- The pages (Migrate, Live progress, Mapping, History) are now a side bar with large items; it also shows the two databases, a
+  "migration is running" note with a Watch button, Change connection and Log out. The top bar is gone from the main screen.
+- Wider page (up to 1680 px), buttons fill their column; the table list is taller.
+- Developer: one button per target schema on the Migrate page. It ticks every table of the schema and the tables they need from
+  other schemas; the run keeps the dependency order.
+- Draft rules: `mc`, `comp`, `opn`, `opr` are always copied to `machine_/component_/operation_/operator_interface_id` (`FIXED_COPIES`).
+
+**Loading a table again without duplicates**
+- New `pipeline/load_methods.py`: each table allows only what is safe: `first_load` (as before), `window` (tables with `batching`) or
+  `upsert` (a table with a match key). The same check runs on the page, in `main.py` (`--method TABLE=METHOD`) and in the runner.
+- New `pipeline/upsert.py`: COPY into a temporary staging table, then one UPDATE (only rows whose data really differs) and one INSERT
+  (new keys). Never deletes, never overwrites ids or creation columns, refuses repeated or empty keys, one SHARE ROW EXCLUSIVE lock
+  (readers are not blocked, lock_timeout applies), all in one transaction. Mapping key: `load: {match: [...]}`; `load: {upsert: false}` forbids it.
+- Eight FOCAS event-log mappings now have a `batching` block (30-day windows on the event time): alarm_history, focas_cycle_details,
+  focas_predictive_maintenance_history, focas_spindle_info, focas_tool_life_history, tool_offset_history, operator_message_info,
+  program_upload_logs. `program_change_logs` stays as it was (its dedupe key has no time column): decision for the team.
+- Migrate page: a "How it loads" column; the choice appears only for a ticked table that has one, resets when unticked, and a changed
+  table needs the engineer to confirm. The Start card stays in view while the list scrolls.
+- Match keys written for 18 masters and 3 FOCAS settings tables (the source's own identifier, e.g. `machine_information: [machine_id]`),
+  so they can all be updated by a later run. Not available: `shift_details` (the QA source repeats shift ids: shift history is still
+  open), `alarm_master`, `planned_down_times`, `plant_machine`, `scheduled_reports` (their identifier is not migrated): hover the
+  "How it loads" cell to see why. All keys are for the team to review.
+- Tests run real SQL on a throwaway PostgreSQL (`scratch_pg` fixture in tests/conftest.py; skipped when PostgreSQL is not installed).
+
 **Code structure (no behaviour change)**
 - `pipeline/transform.py` split: `rules.py` (column rules), `shifts.py` (shift-hour logic), `transform_types.py`; `ui/services.py` became the
   package `ui/services/` (common, database, catalog, launch, progress, files, display). Old import paths keep working.
@@ -24,6 +49,12 @@
   to (unmapped); the YAML is written again and each change is type-checked.
 - The edited draft is validated as a whole after every change (type fit, cast type, lengths and precision, NULL into NOT NULL, required
   and key columns, lookups, a source used twice, unrelated names). ⛔ problems switch the YAML download off.
+- New first tab ✏️ Map columns: the simple way to map. One row per target column with a big drop-down for the source column (or skip), a
+  status icon and a plain message per row; the rule is chosen automatically (a lookup stays a lookup, copy/convert/yes-no by type), with
+  "Show rule and details" for those who want it. Works on a table that is already mapped (rehearse only) and on a new table (starter YAML).
+- Rehearse a changed mapping: A developer can change the source column, rule or details of any
+  target column of a reviewed table; the change is validated and can be REHEARSED only (`main.py run --experiment FILE`, refused for
+  `--mode real`). The reviewed YAML is never changed; the changed columns, who and when are saved under `logs/experiments/`.
 - A ❓ Help tab explains each starter-draft rule (when it is used, an example line) and lists the lookups learned from the reviewed mappings.
 - Nothing maps automatically (cross-database); a reviewed mapping is never changed, choices only fill gaps in `config/overrides`.
 - The starter YAML draft follows the reviewed mappings (`ui/draft_rules.py` learns from them): ids they resolve through a lookup become

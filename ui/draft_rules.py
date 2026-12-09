@@ -20,6 +20,16 @@ def _norm(name : str) -> str:
     return normalize(name)
 
 
+# Direct copies the team always writes, whatever else the table has: source column -> target column (plain copy, no lookup).
+# Add a line here to teach the draft a new one; it shows on the Help tab under "Learned lookups".
+FIXED_COPIES : dict[str, str] = {
+    "mc": "machine_interface_id",
+    "comp": "component_interface_id",
+    "opn": "operation_interface_id",
+    "opr": "operator_interface_id",
+}
+
+
 class Playbook:
     """What the reviewed mappings teach: lookups per source column name, name aliases, how often each habit is used."""
 
@@ -61,7 +71,13 @@ class Playbook:
                              "matched on": ", ".join(f"{k} = {v}" for k, v in (params.get("match") or {}).items()),
                              "returns": params.get("return", ""), "if no match": params.get("on_miss") or "NULL, row kept",
                              "used in": uses})
+        rows += [{"source column": s, "target column": d, "table": "", "matched on": "", "returns": "direct copy",
+                  "if no match": "", "used in": "always"} for s, d in FIXED_COPIES.items()]
         return sorted(rows, key=lambda r: (r["table"], r["source column"].lower(), r["target column"]))
+
+    def copy_for(self, src_name : str) -> str | None:
+        """The target column the team always copies this source column into (FIXED_COPIES), or None."""
+        return {_norm(k): v for k, v in FIXED_COPIES.items()}.get(_norm(src_name))
 
     def alias_for(self, src_name : str, min_uses : int = 2) -> str | None:
         found = self.aliases.get(_norm(src_name))
@@ -336,3 +352,25 @@ def build_column(book : Playbook, s : dict | None, t : dict, rule : str, details
             return bad("this column is NOT NULL")
         return result(rule, {}, "", "info", msg)
     return bad(f"unknown rule {rule}")
+
+
+# ----------------------------------------------------------------------------- the simple column picker
+
+RULE_WORDS = {"load_time": "the time of the load", "omit": "filled by the database", "constant": "a fixed value", "set_null": "always empty",
+              "derived": "calculated from other columns", "shift_time": "calculated from the shift", "map": "translated values",
+              "exists_in": "yes / no from another table", "max": "the latest value", "first_non_null": "the first value",
+              "bool_from_text": "yes / no from text", "lookup": "looked up in a master table", "coalesce": "the value, or a fallback",
+              "cast": "converted", "copy": "copied as it is", "trim": "copied without spaces", "bool": "yes / no"}
+
+
+def auto_rule(book : Playbook, s : dict, t : dict, keep_rule : str | None = None, keep_details : str = "") -> tuple[str, str]:
+    """The rule to use when a person picks source column `s` for target column `t`, without choosing a rule:
+    keep the rule the row had when it still fits (a lookup stays a lookup), else the rule the team would write (copy / cast / bool / lookup)."""
+    if keep_rule in ("lookup", "coalesce", "cast", "bool"):
+        built = build_column(book, s, t, keep_rule, keep_details)
+        if built["verdict"] != "bad":
+            return keep_rule, keep_details
+    out = draft_column(book, s, t)
+    if out is not None:
+        return out["rule"], details_of(out["rule"], out["params"])
+    return (keep_rule if keep_rule in NEEDS_SOURCE else "copy"), keep_details

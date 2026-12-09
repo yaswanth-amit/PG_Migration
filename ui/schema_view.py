@@ -301,6 +301,10 @@ def starter(source_entry : dict , target_entry : dict , database : str = "" , pl
                 twin = tgt_by_name.get(dst[:-len("_iot_id")] + "_interface_id") if dst.lower().endswith("_iot_id") else None
                 if twin is not None and twin["name"] not in taken:
                     accept(s, twin, "kept as text beside the iot id, like the reviewed mappings")
+        fixed = tgt_by_name.get(book.copy_for(s["name"]) or "")
+        if fixed is not None and fixed["name"] not in taken:
+            accept(s, fixed, "direct copy the team always uses")
+            continue
         t = tgt_by_norm.get(normalize(s["name"]))
         how = "same name"
         if t is None or t["name"] in taken:
@@ -460,6 +464,67 @@ def validate_rows(source_entry : dict , target_entry : dict , rows : list[dict] 
     return sorted(unique, key=lambda f: (f["level"] != "bad", f["target"]))
 
 
+# ----------------------------------------------------------------------------- change a REVIEWED mapping (rehearsal only)
+
+def source_entry_from(src_cols : list[dict] , schema : str , name : str) -> dict:
+    return {"schema": schema, "name": name, "rows": 0, "columns": src_cols}
+
+
+def target_entry_from(tgt_cols : dict , schema : str , name : str) -> dict:
+    """The catalog shape of a target table, from the TargetColumn objects the page already reads."""
+    return {"schema": schema, "name": name, "columns": [
+        {"name": c.name, "pg_type": c.pg_type, "nullable": c.nullable, "generated": bool(c.generated or c.is_identity),
+         "default": c.default_expr or ""} for c in tgt_cols.values()]}
+
+
+def reviewed_rows(m , target_entry : dict) -> list[dict]:
+    """One editable row per target column, starting from the REVIEWED mapping exactly as it is (every parameter kept)."""
+    from ui import draft_rules as dr
+    by_dst = {c.dst: c for c in m.columns}
+    rows = []
+    for t in target_entry["columns"]:
+        c = by_dst.get(t["name"])
+        if c is None:
+            rows.append({"target": t["name"], "target_type": t["pg_type"], "nullable": t["nullable"], "source": "", "rule": dr.UNMAPPED,
+                         "details": "", "params": {}, "text": None, "depends_on": "", "verdict": INFO,
+                         "message": "not mapped in the reviewed mapping", "how": "reviewed"})
+            continue
+        line = dr.line(c.dst, c.src, c.rule, c.params)
+        rows.append({"target": t["name"], "target_type": t["pg_type"], "nullable": t["nullable"], "source": c.src or "", "rule": c.rule,
+                     "details": dr.details_of(c.rule, c.params), "params": dict(c.params), "text": line["text"],
+                     "depends_on": c.params.get("table", "") if c.rule == "lookup" else "", "verdict": INFO,
+                     "message": "", "how": "reviewed"})
+    return rows
+
+
+def experiment_columns(m , rows : list[dict]) -> list[dict]:
+    """The columns of the table as the experiment file stores them: reviewed order first, new ones after, and a lookup that matches
+    on '@column' (a column resolved earlier) always after the lookups it needs."""
+    order = {c.dst: i for i, c in enumerate(m.columns)}
+    written = [r for r in rows if r["text"]]
+    written.sort(key=lambda r: (order.get(r["target"], len(order)),))
+    written.sort(key=lambda r: "@" in str((r.get("params") or {}).get("match", "")))
+    out = []
+    for r in written:
+        col = {"dst": r["target"]}
+        if r["source"]:
+            col["src"] = r["source"]
+        col["rule"] = r["rule"]
+        col.update(r.get("params") or {})
+        out.append(col)
+    return out
+
+
+def experiment_changes(base : list[dict] , rows : list[dict]) -> list[dict]:
+    """What differs from the reviewed mapping: [{target, before, after}] (the record of who changed what)."""
+    out = []
+    for a, b in zip(base, rows):
+        if a is b:
+            continue
+        out.append({"target": a["target"], "before": a["text"] or "(not mapped)", "after": b["text"] or "(unmapped)"})
+    return out
+
+
 def yaml_from_rows(source_entry , target_entry , rows , database : str = "" , keys=None , bad=None) -> str:
     keys = keys or {}
     pk = keys.get("source_pk") or []
@@ -528,6 +593,17 @@ CSS = """
 .sm-box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 16px;font-weight:700}
 .sm-box small{display:block;color:var(--mut);font-weight:600;font-size:.7rem;text-transform:uppercase;letter-spacing:.07em}
 .sm-arrow{font-size:1.5rem;color:var(--ac)}
+/* the column picker: big, clear drop-downs that look clickable */
+div[data-baseweb="select"]>div{min-height:46px;border:2px solid var(--line);border-radius:10px;font-size:1rem;font-weight:600;cursor:pointer;
+  background:var(--card);transition:border-color .12s,box-shadow .12s}
+div[data-baseweb="select"]>div:hover{border-color:var(--ac);box-shadow:0 0 0 3px rgba(79,70,229,.18)}
+div[data-baseweb="select"] svg{width:22px;height:22px;color:var(--ac)}
+ul[role="listbox"] li{font-size:1rem;padding:10px 14px;cursor:pointer}
+ul[role="listbox"] li:hover{background:rgba(79,70,229,.16)}
+.sm-name{font-size:1.02rem;font-weight:700}
+.sm-ico{font-size:1.5rem;line-height:1}
+.sm-msg{font-size:.9rem;font-weight:600}
+.sm-msg.ok{color:var(--ok)}.sm-msg.warn{color:var(--warn)}.sm-msg.bad{color:var(--bad)}.sm-msg.skip{color:var(--mut)}
 .sm-note{border-left:5px solid var(--warn);background:rgba(217,119,6,.08);border-radius:10px;padding:10px 14px;margin:8px 0;font-size:.9rem}
 .sm-note.bad{border-left-color:var(--bad);background:rgba(220,38,38,.07)}
 .sm-note.ok{border-left-color:var(--ok);background:rgba(22,163,74,.07)}

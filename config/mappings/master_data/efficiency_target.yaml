@@ -16,6 +16,11 @@ target:
 
 depends_on: [machine_information]
 
+# The key for 'Update changed rows and add new ones' (a later run): the source's own identifier, as it is written in the target.
+# A run is refused, with nothing changed, when the data or the target repeats a key or has no value in it. To be reviewed by the team.
+load:
+  match: [machine_iot_id, start_date, end_date, target_level]
+
 columns:
   - {dst: machine_iot_id,     src: MachineID,       rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # nvarchar(50) NN -> integer NN (part of primary key)
   - {dst: start_date,         src: StartDate,       rule: copy}      # datetime NN -> timestamp without time zone NN (part of primary key)

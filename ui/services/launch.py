@@ -37,7 +37,9 @@ def connection_info() -> dict:
 def build_run_command(tables : list[str] | None , mode : str , confirm_target : str | None = None ,
                       start : datetime | None = None , end : datetime | None = None , days : int | None = None ,
                       max_windows : int | None = None , resume : bool = True ,
-                      progress_file : Path | str | None = None) -> list[str]:
+                      progress_file : Path | str | None = None ,
+                      experiment : Path | str | None = None ,
+                      methods : dict[str, str] | None = None) -> list[str]:
     """The command that starts main.py. tables=None means all. Only values chosen on the page go in."""
     command = [sys.executable, "-u", str(BASE_DIR / "main.py"), "run",
                "--tables", "all" if not tables else ",".join(tables), "--mode", mode]
@@ -55,6 +57,10 @@ def build_run_command(tables : list[str] | None , mode : str , confirm_target : 
         command.append("--no-resume")
     if progress_file:
         command += ["--progress-file", str(progress_file)]
+    if experiment:
+        command += ["--experiment", str(experiment)]
+    for table, method in sorted((methods or {}).items()):         # only a method that differs from the table's default
+        command += ["--method", f"{table}={method}"]
     return command
 
 

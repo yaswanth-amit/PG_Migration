@@ -23,6 +23,16 @@ target:
 
 depends_on: [machine_information]
 
+# Loaded in date windows of 30 days, like the other history tables: a window is deleted and loaded again, so a repeated run
+# creates no duplicates and needs no key. The window is the event time (UpdatedTS -> updated_ts); a row without a time is read in its own window.
+batching:
+  strategy: date_window
+  mode: days
+  days: 30
+  column: UpdatedTS
+  boundaries: half_open
+  null_window: true
+
 columns:
   - {dst: machine_iot_id, src: MachineID, rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, drop_null_key: true, return: iot_id}   # integer (nullable); a row without a machine master is NOT migrated and is listed as dropped_no_parent: an unknown machine and a NULL MachineID alike, as the live function refuses both (owner's decision 2026-12-08)
   - {dst: program_no,     src: ProgramNo, rule: copy}    # nvarchar(1000) -> text, copied as stored

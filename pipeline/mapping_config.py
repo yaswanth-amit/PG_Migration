@@ -164,6 +164,8 @@ def validate_mapping(m : TableMapping , known_tables : set[str]) -> list[str]:
         if col.rule == "lookup" and col.params.get("on_miss") == "drop" and "predefined_match" in col.params:
             errors.append(f"{where}: on_miss: drop cannot be combined with predefined_match.")
 
+    from pipeline.load_methods import validate_load_block
+    errors.extend(validate_load_block(m))
     return errors
 
 

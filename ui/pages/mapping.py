@@ -20,6 +20,7 @@ import streamlit as st
 from pipeline import mapping_overrides as mo
 from pipeline.planner import plan_run, with_dependencies
 from ui import context, draft_rules, schema_view as sv, services
+from ui.pages import map_columns
 from ui.pages import PAGE_LIVE
 
 TONE = {sv.HEALTH_OK: "ok", sv.HEALTH_WARN: "warn", sv.HEALTH_BAD: "bad"}
@@ -52,6 +53,10 @@ def _pair_keys(source_schema, source_table, target_schema, target_table, token):
 @st.cache_data(ttl=600, show_spinner="Reading the columns of the mapped target tables ...")
 def _target_schemas(signature, token):
     return services.fetch_target_schemas(context.get_mappings())
+
+
+def _pair_keys_for(source_schema, source_table, target_schema, target_table):
+    return _pair_keys(source_schema, source_table, target_schema, target_table, st.session_state.get("schema_token", 0))
 
 
 def _pull_bar(ctx) -> tuple[dict | None, dict | None, dict | None, list[str]]:
@@ -129,35 +134,39 @@ def _pairs_frame(pairs : list[dict], only_attention : bool) -> pd.DataFrame:
                          for r in rows])
 
 
-def _rehearse(ctx, choice : str) -> None:
-    """Start a rehearsal of this one table (and the tables it needs that are not migrated yet). Nothing is kept."""
+def _rehearse(ctx, choice : str, make_experiment=None, extra_blockers=(), label="Rehearse this table", key=None) -> None:
+    """Start a rehearsal of this one table (and the tables it needs that are not migrated yet). Nothing is kept.
+    make_experiment: a function that saves the user's changed columns and returns the file, called only when the button is pressed."""
     ss = st.session_state
     ms = ctx.ms
     windowed = "batching" in ms.tables[choice].raw
     selected = with_dependencies({choice}, ms.tables, ctx.completed)
     tables = plan_run(selected, ms.load_order)
-    blockers = []
+    blockers = list(extra_blockers)
     if services.running_runs() or ctx.active:
         blockers.append("A migration is running.")
     if choice in ctx.completed and not windowed:
         blockers.append("This table is already migrated. A rehearsal of a table that holds rows is refused (the target must be empty).")
-    st.markdown("##### 🧪 Try this table")
-    st.caption("A rehearsal loads the table in a transaction that is rolled back, with your saved choices applied. "
+    st.markdown("##### 🧪 Try this table" if not make_experiment else "##### 🧪 Rehearse with my mapping")
+    st.caption("A rehearsal loads the table in a transaction that is rolled back, with "
+               + ("the columns exactly as you changed them. " if make_experiment else "your saved choices applied. ") +
                "It shows how many rows would load and how many would be listed as exceptions. Nothing is kept."
                + (" Only the first window is read." if windowed else ""))
     if len(tables) > 1:
         st.caption("It also rehearses the tables it needs that are not migrated yet: " + ", ".join(t for t in tables if t != choice))
-    if st.button("Rehearse this table", key=f"rehearse_{choice}", disabled=bool(blockers), type="primary"):
+    if st.button(label, key=key or f"rehearse_{choice}", disabled=bool(blockers), type="primary"):
         progress_path = services.new_progress_path()
+        experiment = make_experiment() if make_experiment else None
         command = services.build_run_command(tables, "rehearsal", None, None, None, None, 1 if windowed else None, True,
-                                             progress_file=progress_path)
+                                             progress_file=progress_path, experiment=experiment)
         process, out_path = services.launch_run(command, ss.conn_settings)
         ss.update(run_options={"mode": "rehearsal", "tables": tables, "start": None, "end": None, "days": None,
-                               "max_windows": 1 if windowed else None, "resume": True, "continue": False, "skipped": {}},
+                               "max_windows": 1 if windowed else None, "resume": True, "continue": False, "skipped": {},
+                               **({"experiment": str(experiment)} if experiment else {})},
                   package=None, package_key=None, proc=process, launch_out=out_path, progress_path=str(progress_path),
                   run_mode="rehearsal", was_active=True, started_ts=datetime.now().timestamp())
         ss._goto_main = PAGE_LIVE
-        st.toast("Rehearsal started.", icon="🧪")
+        st.toast("Rehearsal started." if not experiment else "Rehearsal with your mapping started.", icon="🧪")
         st.rerun()
     for reason in blockers:
         st.caption("• " + reason)
@@ -318,6 +327,7 @@ def _table(ctx, src_cat, tgt_schemas) -> None:
                          expanded=bool(s["src_open"] or s["tgt_open"] or saved)):
             _choices(choice, reviewed, src_cols, tgt_cols, saved, s["src_rows"], s["tgt_rows"])
         _rehearse(ctx, choice)
+        st.caption("To change this mapping and rehearse it, use the **✏️ Map columns** tab.")
 
     if m.default:
         st.markdown("**Filled by the database (not written by the migration)**")
@@ -364,95 +374,8 @@ def _not_mapped(ctx, src_cat, tgt_cat, errors) -> None:
             st.caption("None.")
         st.caption("Many of these are filled by the live system (calculations, logs, staging) and are not meant to be migrated.")
 
-    st.markdown("##### Starter mapping for a pair")
-    st.caption("The draft follows how the reviewed mappings are written: columns are paired by name or by a rename those mappings use, "
-               "ids they resolve through a lookup become lookups (with depends_on), conversions use the target type, NULL in a NOT NULL "
-               "column gets the team's fallback, audit columns follow the conventions, and the keys come from both databases. "
-               "It is a draft for review: the migration does not read it.")
-    sources = [r["source"] for r in unmapped_src]
-    targets = sorted(tgt_cat)
-    if not sources:
-        st.caption("Every source table is already read by a mapping.")
-        return
-    a, b = st.columns(2)
-    with a:
-        pick_src = st.selectbox("Source table", sources, key="starter_src")
-    src_entry = next(e for k, e in src_cat.items() if f"{e['schema']}.{e['name']}" == pick_src)
-    guess, why = sv.suggest_target(src_entry["name"], targets)
-    with b:
-        pick_tgt = st.selectbox("Target table", targets, index=targets.index(guess) if guess else 0, key=f"starter_tgt_{pick_src}",
-                                help=("Suggested: " + guess + f" ({why})") if guess else "No table with a similar name.")
-    tgt_entry = tgt_cat[pick_tgt]
-    book = _playbook(ctx.ms, tuple(sorted(ctx.ms.tables)))
-    keys = _pair_keys(src_entry["schema"], src_entry["name"], tgt_entry["schema"], tgt_entry["name"], st.session_state.get("schema_token", 0))
-    out = sv.starter(src_entry, tgt_entry, (ctx.info or {}).get("source_database", ""), playbook=book, keys=keys)
-    base = out["rows"]
-    source_names = [c["name"] for c in src_entry["columns"]]
-
-    st.markdown("##### Change a column or its rule")
-    st.caption("Every target column is a row. Pick a different **source column** or **rule**, or set a row to (unmapped); the YAML below "
-               "is written again from your choices. " + draft_rules.DETAILS_HELP + ".")
-    ss = st.session_state
-    key = f"starter_edit_{pick_src}_{pick_tgt}_{ss.get('starter_reset', 0)}"
-    frame = pd.DataFrame([{"target column": r["target"], "target type": r["target_type"], "source column": r["source"],
-                           "rule": r["rule"], "details": r["details"]} for r in base])
-    edited = st.data_editor(frame, key=key, hide_index=True, width="stretch", num_rows="fixed",
-                            disabled=["target column", "target type"], height=min(560, 60 + 36 * max(len(frame), 1)),
-                            column_config={
-                                "source column": st.column_config.SelectboxColumn("source column", options=[""] + source_names,
-                                                                                  help="Which source column fills this target column."),
-                                "rule": st.column_config.SelectboxColumn("rule", options=draft_rules.RULE_CHOICES, required=True,
-                                                                         help="What to do with the value. See the Help tab."),
-                                "details": st.column_config.TextColumn("details", help=draft_rules.DETAILS_HELP)})
-    rows = sv.edit_rows(src_entry, tgt_entry, base, [
-        {"target": r["target column"], "source": r["source column"], "rule": r["rule"], "details": r["details"]}
-        for r in edited.fillna("").to_dict("records")], book)
-    changed = sum(1 for a, b in zip(base, rows) if a is not b)
-    if st.button("↩️ Back to the suggested draft", key="starter_reset_btn", disabled=not changed):
-        ss.starter_reset = ss.get("starter_reset", 0) + 1
-        st.rerun()
-
-    written = [r for r in rows if r["text"]]
-    used = {r["source"] for r in written if r["source"]}
-    problems = [r for r in rows if r["verdict"] == sv.BAD and r["rule"] != draft_rules.UNMAPPED]
-    st.markdown(sv.tiles([
-        ("Mapped columns", len(written), "ok" if written else "warn", f"{changed} changed by you" if changed else "as suggested"),
-        ("Does not fit", len(problems), "bad" if problems else "ok", "pick another source or rule"),
-        ("Source columns left", len(source_names) - len(used), "warn" if len(used) < len(source_names) else "ok", "unmapped: skipped"),
-        ("Target columns left", len(rows) - len(written), "warn" if len(written) < len(rows) else "ok", "unmapped: skipped"),
-    ]), unsafe_allow_html=True)
-    for r in problems:
-        st.markdown(sv.note(f"{r['target']}: {r['message']}", "bad"), unsafe_allow_html=True)
-    known = set(ctx.ms.tables) | {e["name"] for e in tgt_cat.values()}
-    findings = sv.validate_rows(src_entry, tgt_entry, rows, keys, known)
-    errors = [f for f in findings if f["level"] == "bad"]
-    warns = [f for f in findings if f["level"] == "warn"]
-    st.markdown("##### Validation of this draft")
-    if errors:
-        st.markdown(sv.note(f"{len(errors)} problem(s) to fix before this draft is usable.", "bad"), unsafe_allow_html=True)
-    elif warns:
-        st.markdown(sv.note(f"No errors. {len(warns)} point(s) to look at.", ""), unsafe_allow_html=True)
-    else:
-        st.markdown(sv.note("Every mapped column is valid: types fit, required columns have a value, keys are filled.", "ok"), unsafe_allow_html=True)
-    if findings:
-        st.dataframe(pd.DataFrame([{"": "⛔" if f["level"] == "bad" else "⚠️", "target": f["target"], "source": f["source"],
-                                    "check": f["check"], "what is wrong": f["message"]} for f in findings]),
-                     hide_index=True, width="stretch", height=min(420, 60 + 36 * len(findings)),
-                     column_config={"what is wrong": st.column_config.TextColumn(width="large")})
-    checks = [r for r in rows if r["rule"] != draft_rules.UNMAPPED]
-    if checks:
-        with st.expander("Check of every mapped column", expanded=False):
-            st.dataframe(pd.DataFrame([{"": sv.ICON.get(r["verdict"], "➖"), "target": r["target"], "source": r["source"], "rule": r["rule"],
-                                        "paired by": r.get("how", ""), "check": r["message"]} for r in checks]),
-                         hide_index=True, width="stretch")
-    yaml_text = sv.yaml_from_rows(src_entry, tgt_entry, rows, (ctx.info or {}).get("source_database", ""), keys, out["type_mismatch"])
-    with st.expander("Starter YAML (draft)", expanded=True):
-        st.code(yaml_text, language="yaml")
-    st.download_button("⬇️ Download the starter YAML", yaml_text.encode("utf-8"), disabled=bool(errors),
-                       file_name=f"starter_{src_entry['name']}.yaml", mime="text/yaml", key="starter_dl",
-                       help="Fix the ⛔ problems first." if errors else None)
-    if errors:
-        st.caption("The download is switched off while the validation shows ⛔ problems.")
+    st.caption("To map one of these tables, use the **✏️ Map columns** tab → *Map a new table*: it suggests a mapping, you change what you want, "
+               "and every row is checked.")
 
 
 # ----------------------------------------------------------------------------- tab 4: help
@@ -480,6 +403,12 @@ def _help(ctx) -> None:
                 "fill **details** where the rule needs one (cast type, coalesce fallback, constant value, lookup as `table.match_column`), or set the "
                 "rule to `(unmapped)`. The YAML is written again from your choices, and each change is checked (⛔ when the type does not fit "
                 "or a source column is missing). *Back to the suggested draft* undoes all your changes.")
+    st.markdown("##### Map columns (the simple way)")
+    st.markdown("Open **✏️ Map columns**. Choose *Change a table that is already mapped* or *Map a new table*. Every row is a target column: "
+                "open its drop-down and pick the source column it takes its value from, or skip it. The suggested mapping is there first. "
+                "The rule is chosen for you; switch on *Show rule and details* to see or change it. The icon on each row tells you at once: "
+                "✅ fine, ⚠️ works but look at it, ⛔ does not fit, ⏭️ skipped. For a mapped table, **Rehearse with my mapping** is rolled back and a "
+                "real run always uses the reviewed mapping, so nothing you change reaches the database.")
     st.markdown("##### Validation of the draft")
     st.markdown("After every change the whole draft is checked. ⛔ **problems** (the download is switched off until fixed): a data type that cannot be "
                 "loaded, a cast to a type that does not match the target, a lookup into a non-integer column, a NOT NULL column with no value, "
@@ -509,7 +438,10 @@ def render(ctx) -> None:
     st.caption("Pull the tables and columns of both databases, see what each mapping covers, check the data types, and decide what "
                "is left. Read-only: it never changes a database or a reviewed mapping.")
     src_cat, tgt_cat, tgt_schemas, errors = _pull_bar(ctx)
-    overview, columns, others, help_tab = st.tabs(["📊 Overview", "🔎 Table columns", "🧩 Tables not mapped", "❓ Help"])
+    simple, overview, columns, others, help_tab = st.tabs(["✏️ Map columns", "📊 Overview", "🔎 Table columns", "🧩 Tables not mapped", "❓ Help"])
+    with simple:
+        map_columns.render(ctx, src_cat, tgt_cat, tgt_schemas, errors,
+                           {"playbook": _playbook, "pair_keys": _pair_keys_for, "rehearse": _rehearse})
     with overview:
         _overview(ctx, src_cat, tgt_cat, tgt_schemas, errors)
     with columns:

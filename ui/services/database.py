@@ -1,5 +1,5 @@
 """Read-only reads of the migration.* tracking tables (status, runs, windows, events) and the stop-marker."""
-from ui.services.common import is_offline
+from ui.services.common import is_offline, why
 
 
 # ----------------------------------------------------------------------------- database (read only)
@@ -21,7 +21,7 @@ def query(sql_text : str , params : tuple = ()) -> tuple[list[dict], str | None]
                 conn.rollback()
                 return [], "The 'migration' schema does not exist yet. Create it from sql/migration_schema.sql."
     except Exception as e:                      # noqa: BLE001 - the page must keep working without a database
-        return [], f"Cannot read the target database ({type(e).__name__})."
+        return [], f"Cannot read the target database ({why(e)})."
 
 
 def fetch_status() ->tuple[dict[str, dict], str | None]:
@@ -73,4 +73,4 @@ def mark_running_as_stopped() -> str | None:
                 cur.execute("UPDATE migration.run SET status='cancelled', finished_at=now() WHERE status='running'")
         return None
     except Exception as e:                      # noqa: BLE001
-        return f"Could not update the tracking tables ({type(e).__name__})."
+        return f"Could not update the tracking tables ({why(e)})."

@@ -14,6 +14,11 @@ target:
   primary_key: [rework_no]       # has default sequence rework_information_rework_no_seq, but the source value is supplied
   unique: []
 
+# The key for 'Update changed rows and add new ones' (a later run): the source's own identifier, as it is written in the target.
+# A run is refused, with nothing changed, when the data or the target repeats a key or has no value in it. To be reviewed by the team.
+load:
+  match: [rework_no]
+
 columns:
   - {dst: rework_no,           src: Reworkno,          rule: copy}   # int NN         -> integer NN (primary key, source value kept)
   - {dst: rework_id,           src: Reworkid,          rule: copy}   # nvarchar(50) NN -> text NN

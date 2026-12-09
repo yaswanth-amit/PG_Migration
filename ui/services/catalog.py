@@ -1,6 +1,6 @@
 """Read-only reads of the two databases' structure: columns, whole-database catalogs, keys, row counts."""
 from datetime import date
-from ui.services.common import is_offline
+from ui.services.common import is_offline, why
 
 
 def fetch_source_range(m) -> tuple[date | None, date | None]:
@@ -48,7 +48,7 @@ def fetch_source_columns(m) -> tuple[list[dict], str | None]:
             out.append({"name": name, "type": dtype, "type_text": shown, "nullable": nullable == "YES"})
         return out, None
     except Exception as e:                      # noqa: BLE001 - the page must keep working without the source
-        return [], f"Cannot read the source database ({type(e).__name__})."
+        return [], f"Cannot read the source database ({why(e)})."
 
 
 def fetch_target_columns(m) -> tuple[dict, str | None]:
@@ -64,7 +64,7 @@ def fetch_target_columns(m) -> tuple[dict, str | None]:
             conn.rollback()
         return cols, None
     except Exception as e:                      # noqa: BLE001
-        return {}, f"Cannot read the target database ({type(e).__name__})."
+        return {}, f"Cannot read the target database ({why(e)})."
 
 
 SOURCE_CATALOG_SQL = """
@@ -116,7 +116,7 @@ def fetch_source_catalog() -> tuple[dict | None, str | None]:
                                      "nullable": nullable == "YES"})
         return catalog, None
     except Exception as e:                      # noqa: BLE001 - the page must keep working without the source
-        return None, f"Cannot read the source database ({type(e).__name__})."
+        return None, f"Cannot read the source database ({why(e)})."
 
 
 TARGET_CATALOG_SQL = r"""
@@ -151,7 +151,7 @@ def fetch_target_catalog() -> tuple[dict | None, str | None]:
                                      "generated": bool(generated), "default": default or ""})
         return catalog, None
     except Exception as e:                      # noqa: BLE001
-        return None, f"Cannot read the target database ({type(e).__name__})."
+        return None, f"Cannot read the target database ({why(e)})."
 
 
 SOURCE_PK_SQL = """
@@ -212,7 +212,7 @@ def fetch_target_schemas(ms) -> tuple[dict | None, str | None]:
             conn.rollback()
         return out, None
     except Exception as e:                      # noqa: BLE001
-        return None, f"Cannot read the target database ({type(e).__name__})."
+        return None, f"Cannot read the target database ({why(e)})."
 
 
 def range_has_data(start : date , end : date , low : date | None , high : date | None) -> bool:
@@ -264,4 +264,4 @@ def fetch_row_counts(ms , names : list[str] , side : str = "both") -> tuple[dict
                 tgt.rollback()
         return counts, None
     except Exception as e:                      # noqa: BLE001 - the page must keep working without the databases
-        return None, f"Cannot check the tables in both databases ({type(e).__name__})."
+        return None, f"Cannot check the tables in both databases ({why(e)})."

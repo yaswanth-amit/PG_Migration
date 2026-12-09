@@ -19,7 +19,7 @@ from ui import context, session
 from ui.pages import PAGE_HISTORY, PAGE_LIVE, PAGE_MAPPING, PAGE_MIGRATE
 from ui.pages import connect, header, history, live, login, mapping, migrate
 
-st.set_page_config(page_title="TPM Data Migration", page_icon="🚀", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="TPM Data Migration", page_icon="🚀", layout="wide", initial_sidebar_state="expanded")
 st.markdown(view.CSS + view.CSS_SCREENS, unsafe_allow_html=True)
 session.init()
 ss = st.session_state
@@ -37,14 +37,13 @@ if ss.stage == session.STAGE_CONNECT or ss.conn_settings is None:
 # ----------------------------------------------------------------------------- 3. main
 dev = session.is_dev()
 ctx = context.build(dev)
-header.render(ctx)
 
 pages = [PAGE_MIGRATE, PAGE_LIVE] + ([PAGE_MAPPING, PAGE_HISTORY] if dev else [])
 if "_goto_main" in ss:                                  # a page change asked for by an action (Start -> progress)
     ss.main_page = ss.pop("_goto_main")
 if ss.get("main_page") not in pages:
     ss.main_page = PAGE_MIGRATE
-st.radio("Page", pages, key="main_page", horizontal=True, label_visibility="collapsed")
+header.render(ctx, pages)                               # the side bar, with the page choice
 
 page = ss.main_page
 if page == PAGE_MIGRATE:

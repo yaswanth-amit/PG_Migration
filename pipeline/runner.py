@@ -13,6 +13,8 @@ from pathlib import Path
 import polars as pl
 
 from pipeline import batching
+from pipeline import load_methods as lm
+from pipeline import upsert as up
 from pipeline import extract as ex
 from pipeline import load as ld
 from pipeline import maxtime as mt
@@ -51,6 +53,7 @@ class RunOptions:
     report_dir : Path = ld.REPORT_DIR
     note : str | None = None
     progress : object | None = None         # a progress.ProgressReporter; None = no live progress file
+    methods : dict[str, str] = field(default_factory=dict)   # table -> load method (pipeline.load_methods); missing = the table's default
 
 
 @dataclass
@@ -237,6 +240,7 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
 
     selected = set(options.tables) if options.tables else set(ms.tables)
     errors = validate_selection(selected, ms.tables, tracker.completed_tables())
+    errors += lm.validate_choices(ms, options.methods, selected)     # a wrong method is refused here, whatever started the run
     if errors:
         raise SelectionError(errors)
     order = plan_run(selected, ms.load_order)
@@ -328,7 +332,12 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
                     if "batching" in m.raw:
                         _run_window_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real)
                     else:
-                        _run_plain_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real)
+                        method = lm.method_for(ms, name, options.methods)
+                        if method == lm.UPSERT and lm.upsert_problem(m) is not None:      # after the source adaptation
+                            raise ValueError(f"the upsert is not possible: {lm.upsert_problem(m)}")
+                        if method != lm.FIRST_LOAD:
+                            log.info("load method: %s (match key: %s)", method, ", ".join(lm.match_columns(m)))
+                        _run_plain_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real, method)
 
                     cache.forget(name)
                     outcome.status = tracking.status_for(outcome.rows_excepted)
@@ -382,7 +391,7 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
 
 # ----------------------------------------------------------------------------- one table
 
-def _run_plain_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker , run_id , log , real):
+def _run_plain_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker , run_id , log , real , method=lm.FIRST_LOAD):
     counters = {"read": 0}
     exception_frames : list[pl.DataFrame] = []
     progress = options.progress if options.progress is not None else NULL_PROGRESS
@@ -395,13 +404,24 @@ def _run_plain_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker
         tracking.write_table_result(conn, run_id, m.name, counters["read"], summary.rows_loaded,
                                     summary.rows_with_exceptions, summary.lookup_misses or ctx_misses(m, ctx))
 
+    upsert = method == lm.UPSERT
     if real:
-        summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
-                                before_commit=record_in_transaction)
+        if upsert:
+            summary = up.load_table_upsert(tgt_conn, m, ctx, results, report_dir=options.report_dir,
+                                           before_commit=record_in_transaction)
+        else:
+            summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
+                                    before_commit=record_in_transaction)
     else:
         with tgt_conn.transaction():              # a savepoint inside the rehearsal transaction
-            summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
-                                    rehearse=True, manage_transaction=False)
+            if upsert:
+                summary = up.load_table_upsert(tgt_conn, m, ctx, results, report_dir=options.report_dir,
+                                               rehearse=True, manage_transaction=False)
+            else:
+                summary = ld.load_table(tgt_conn, m, ctx, results, report_dir=options.report_dir,
+                                        rehearse=True, manage_transaction=False)
+    if upsert:
+        log.info("upsert: %d new, %d updated, %d unchanged", summary.rows_inserted, summary.rows_updated, summary.rows_unchanged)
 
     progress.table_stage(m.name, "record")
     _check_nothing_vanished(m, counters["read"], summary.rows_loaded, summary.rows_with_exceptions, m.name,

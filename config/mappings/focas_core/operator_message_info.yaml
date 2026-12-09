@@ -23,6 +23,16 @@ target:
 
 depends_on: [machine_information]
 
+# Loaded in date windows of 30 days, like the other history tables: a window is deleted and loaded again, so a repeated run
+# creates no duplicates and needs no key. The window is the event time (AlarmTime -> alarm_time); a row without a time is read in its own window.
+batching:
+  strategy: date_window
+  mode: days
+  days: 30
+  column: AlarmTime
+  boundaries: half_open
+  null_window: true
+
 columns:
   - {dst: machine_iot_id,  src: MachineID,    rule: lookup, table: machine_information, match: {machine_id: MachineID}, on_miss: drop, return: iot_id}   # nvarchar(100) -> integer; an unknown machine is NOT migrated and is listed as dropped_no_parent
   - {dst: alarm_no,        src: AlarmNo,      rule: cast, to: text}    # bigint -> text, as the live function (alarm_no::text)

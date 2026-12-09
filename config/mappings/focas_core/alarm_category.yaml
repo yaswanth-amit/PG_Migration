@@ -22,6 +22,11 @@ target:
 
 depends_on: []
 
+# The key for 'Update changed rows and add new ones' (a later run): the source's own identifier, as it is written in the target.
+# A run is refused, with nothing changed, when the data or the target repeats a key or has no value in it. To be reviewed by the team.
+load:
+  match: [alarm_group_no]
+
 columns:
   - {dst: alarm_group_no, src: AlarmNo, rule: cast, to: integer}   # smallint NN -> integer NN
   - {dst: name,           src: Name,    rule: copy}                # nvarchar(200) NN -> text NN
