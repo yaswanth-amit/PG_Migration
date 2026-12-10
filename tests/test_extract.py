@@ -186,3 +186,62 @@ def test_the_window_condition_of_a_joined_table_uses_the_parent_column():
 def test_a_table_without_a_join_is_read_as_before():
     sql = extract.build_select_sql(T["plant_information"])
     assert " AS a" in sql and "LEFT JOIN" not in sql and "a.[" not in sql
+
+
+# ---------------------------------------------------------------- the rows -> DataFrame step
+from datetime import date, time
+from decimal import Decimal
+
+
+def _desc(name, py_type, precision=0, scale=0):
+    return (name, py_type, None, None, precision, scale, True)
+
+
+def test_the_polars_type_comes_from_the_cursor_description():
+    assert extract.polars_dtype(_desc("a", bool)) == pl.Boolean              # bool is checked before int
+    assert extract.polars_dtype(_desc("a", int)) == pl.Int64
+    assert extract.polars_dtype(_desc("a", float)) == pl.Float64
+    assert extract.polars_dtype(_desc("a", str)) == pl.String
+    assert extract.polars_dtype(_desc("a", datetime)) == pl.Datetime("us")   # datetime is checked before date
+    assert extract.polars_dtype(_desc("a", date)) == pl.Date
+    assert extract.polars_dtype(_desc("a", time)) == pl.Time
+    assert extract.polars_dtype(_desc("a", bytes)) == pl.Binary
+    assert extract.polars_dtype(_desc("a", Decimal, 18, 5)) == pl.Decimal(18, 5)
+    assert extract.polars_dtype(_desc("a", Decimal, 0, 0)) is None           # no usable precision: inferred
+    assert extract.polars_dtype(_desc("a", object)) is None
+    assert extract.polars_dtype(("a",)) is None                              # a short description entry
+
+
+def test_a_column_that_is_null_in_the_whole_batch_keeps_its_database_type():
+    rows = [(1, None, None), (2, None, None)]
+    descs = [_desc("id", int), _desc("note", str), _desc("at", datetime)]
+    df = extract.frame_from_rows(rows, ["id", "note", "at"], [extract.polars_dtype(d) for d in descs])
+    assert df.schema == {"id": pl.Int64, "note": pl.String, "at": pl.Datetime("us")}
+    assert df.height == 2
+
+
+def test_the_frame_holds_the_same_values_as_the_rows():
+    rows = [(1, "a", Decimal("1.50000"), datetime(2026, 1, 2, 3, 4, 5), True),
+            (2, None, None, None, False)]
+    descs = [_desc("i", int), _desc("s", str), _desc("d", Decimal, 18, 5), _desc("t", datetime), _desc("b", bool)]
+    df = extract.frame_from_rows(rows, [d[0] for d in descs], [extract.polars_dtype(d) for d in descs])
+    assert df.rows() == rows
+
+
+def test_an_unknown_type_is_inferred_and_extract_batches_reads_in_chunks():
+    class Cursor:
+        description = [_desc("id", int), _desc("odd", object)]
+        def __init__(self): self.left = [(1, "x"), (2, "y"), (3, "z")]
+        def execute(self, sql, *params): pass
+        def fetchmany(self, n):
+            out, self.left = self.left[:n], self.left[n:]
+            return out
+        def close(self): pass
+
+    class Conn:
+        def cursor(self): return Cursor()
+
+    frames = list(extract.extract_batches(Conn(), T["customer_information"], batch_size=2))
+    assert [f.height for f in frames] == [2, 1]
+    assert frames[0].schema["id"] == pl.Int64 and frames[0].schema["odd"] == pl.String
+    assert pl.concat(frames).rows() == [(1, "x"), (2, "y"), (3, "z")]

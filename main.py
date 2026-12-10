@@ -9,9 +9,11 @@ Exit codes: 0 finished, 1 a table failed, 2 bad request (selection, options, mis
 3 the migration tracking schema is missing in the target database.
 """
 import argparse
+import os
 import sys
 from datetime import datetime, time
 
+from pipeline.connections import _load_dotenv
 from pipeline.final_steps import load_final_steps
 from pipeline.mapping_config import MappingSet, load_mappings
 from pipeline.planner import plan_run, validate_selection, dependents
@@ -19,6 +21,7 @@ from pipeline.runner import RunOptions, SelectionError, run_migration
 
 EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_NO_TRACKING_SCHEMA = 0, 1, 2, 3
 REHEARSAL_DEFAULT_WINDOWS = 2
+DEFAULT_BATCH_SIZE, MIN_BATCH_SIZE, MAX_BATCH_SIZE = 50_000, 1_000, 1_000_000
 
 
 def parse_tables(text : str | None) -> list[str] | None:
@@ -26,6 +29,21 @@ def parse_tables(text : str | None) -> list[str] | None:
     if text is None or text.strip().lower() == "all":
         return None
     return [name.strip() for name in text.split(",") if name.strip()]
+
+
+def batch_size_from_env() -> int:
+    """MIGRATION_BATCH_SIZE from the environment or .env; a missing value means the default, a bad one is refused."""
+    _load_dotenv()                                        # fills os.environ from .env without overriding it
+    text = (os.environ.get("MIGRATION_BATCH_SIZE") or "").strip()
+    if not text:
+        return DEFAULT_BATCH_SIZE
+    try:
+        size = int(text.replace("_", "").replace(",", ""))
+    except ValueError:
+        raise ValueError(f"MIGRATION_BATCH_SIZE must be a whole number, not '{text}'") from None
+    if not MIN_BATCH_SIZE <= size <= MAX_BATCH_SIZE:
+        raise ValueError(f"MIGRATION_BATCH_SIZE must be between {MIN_BATCH_SIZE:,} and {MAX_BATCH_SIZE:,}, not {size:,}")
+    return size
 
 
 def parse_day(text : str) -> datetime:
@@ -61,7 +79,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-windows", type=int, default=None,
                      help="autodata: only the first N windows (0 = all; rehearsal default 2)")
     run.add_argument("--no-resume", action="store_true", help="real run: do not skip windows completed earlier")
-    run.add_argument("--batch-size", type=int, default=50_000)
+    run.add_argument("--batch-size", type=int, default=None,
+                     help=f"rows read and loaded per chunk; default MIGRATION_BATCH_SIZE from .env, else {DEFAULT_BATCH_SIZE:,}")
     run.add_argument("--progress-file", default=None,
                      help="write live progress (names, counts, stages) to this JSON file; the web page reads it")
     run.add_argument("--no-tracking", action="store_true",
@@ -84,12 +103,16 @@ def options_from_args(args : argparse.Namespace) -> RunOptions:
     if args.end is not None:                              # --to is a day: include all of it
         end = datetime.combine(args.end.date(), time.max)
 
+    batch_size = args.batch_size if args.batch_size is not None else batch_size_from_env()
+    if not MIN_BATCH_SIZE <= batch_size <= MAX_BATCH_SIZE:
+        raise ValueError(f"--batch-size must be between {MIN_BATCH_SIZE:,} and {MAX_BATCH_SIZE:,}, not {batch_size:,}")
+
     progress = None
     if getattr(args, "progress_file", None):
         from pipeline.progress import ProgressReporter
         progress = ProgressReporter(args.progress_file)
 
-    return RunOptions(tables=parse_tables(args.tables), mode=args.mode, batch_size=args.batch_size,
+    return RunOptions(tables=parse_tables(args.tables), mode=args.mode, batch_size=batch_size,
                       days=args.days, start=args.start, end=end, resume=not args.no_resume,
                       max_windows=max_windows, progress=progress)
 

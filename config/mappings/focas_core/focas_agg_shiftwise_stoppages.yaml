@@ -11,6 +11,9 @@ source:
   schema: dbo
   table: FocasWeb_ShiftwiseStoppages
   natural_key: [MachineID, Batchstart]
+  # The source stores every stoppage twice: under its real shift and again as a whole-day copy (Shift 'DAY', ShiftID 4, the full duration).
+  # The whole-day copy is not read: the real-shift rows are cut by shift (split_by_shift) and add up to the same duration.
+  filter: "ISNULL(a.[Shift], '') <> 'DAY' AND ISNULL(a.[ShiftID], 0) <> 4"   # fixed row condition (source.filter), applied to every read
 
 target:
   schema: focas_core

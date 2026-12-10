@@ -1,6 +1,7 @@
 """Step 1 of 3, EXTRACT: builds the SELECT of the mapped source columns and reads them in chunks (plain tables or date windows)."""
 import polars as pl
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from typing import Iterator, Sequence
 from pipeline.mapping_config import TableMapping
 from pipeline.down_aggregate import DOWN_COLUMNS, DownAggregate
@@ -144,6 +145,43 @@ def build_select_sql(m : TableMapping , where : str | None = None , ordered : bo
     return sql
 
 
+def polars_dtype(desc) -> pl.DataType | None:
+    """The Polars type of one result column, from the driver's cursor.description entry
+    (name, python type, display size, internal size, precision, scale, nullable). None = unknown type: Polars infers it.
+    The type comes from the database, not from the first rows, so a column that is NULL in a whole batch keeps its type."""
+    py_type = desc[1] if len(desc) > 1 else None
+    if py_type is bool:                                   # before int: bool is a subclass of int
+        return pl.Boolean
+    if py_type is int:
+        return pl.Int64
+    if py_type is float:
+        return pl.Float64
+    if py_type is str:
+        return pl.String
+    if py_type is datetime:                               # before date: datetime is a subclass of date
+        return pl.Datetime("us")
+    if py_type is date:
+        return pl.Date
+    if py_type is time:
+        return pl.Time
+    if py_type in (bytes, bytearray):
+        return pl.Binary
+    if py_type is Decimal:
+        precision = desc[4] if len(desc) > 4 else None
+        scale = desc[5] if len(desc) > 5 else None
+        if isinstance(precision, int) and isinstance(scale, int) and 1 <= precision <= 38 and 0 <= scale <= precision:
+            return pl.Decimal(precision, scale)
+    return None
+
+
+def frame_from_rows(rows : Sequence , col_names : list[str] , dtypes : list) -> pl.DataFrame:
+    """A DataFrame from the rows the driver returned, built by column. zip(*rows) walks the rows in C code, so no
+    tuple is made per row, and a column of known type is not scanned to find its type."""
+    columns = list(zip(*rows))
+    return pl.DataFrame([pl.Series(name, values, dtype=dtype)
+                         for name, values, dtype in zip(col_names, columns, dtypes)])
+
+
 def extract_batches(conn , m : TableMapping , where : str | None = None , params : Sequence = () ,
                     batch_size : int = 50_000 , icd_lookback_seconds : int | None = None ,
                     prod_icd_cycles : pl.DataFrame | None = None ,
@@ -163,6 +201,7 @@ def extract_batches(conn , m : TableMapping , where : str | None = None , params
         cursor.execute(sql, *params)
 
         col_names = [desc[0] for desc in cursor.description]
+        dtypes = [polars_dtype(desc) for desc in cursor.description]     # None = not known, inferred per column
         first_schema : dict | None = None
 
         while True:
@@ -170,17 +209,10 @@ def extract_batches(conn , m : TableMapping , where : str | None = None , params
             if not rows:
                 break
 
-            # Convert pyodbc.Row to tuples, then into a Polars DataFrame.
-            # infer_schema_length=None looks at every row of the batch, so a column that is NULL
-            # in the first rows but has values later is still typed correctly.
-            df = pl.DataFrame(
-                [tuple(r) for r in rows],
-                schema=col_names,
-                orient="row",
-                infer_schema_length=None,
-            )
+            df = frame_from_rows(rows, col_names, dtypes)
 
-            # A later batch whose column is entirely NULL gets the Null type: use the type of the first batch.
+            # A column of unknown type that is entirely NULL in a later batch gets the Null type:
+            # use the type of the first batch.
             if first_schema is None:
                 first_schema = dict(df.schema)
             else:
