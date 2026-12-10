@@ -1,6 +1,20 @@
 # Changelog
 
-## 1.1.0 (in progress, not released)
+## 1.1.0 (2026-12-10)
+
+**New: batch size in `.env`**
+- `MIGRATION_BATCH_SIZE` sets the rows read and loaded per chunk (1,000 to 1,000,000; default 50,000). `--batch-size` still wins.
+  A value outside the range, or text, stops the run with a clear message.
+
+**Faster source read**
+- Each chunk is built by column with the types the database reports (cursor description), instead of one tuple per row and a scan of
+  every row to infer types. A column that is NULL for a whole chunk keeps its type. A decimal column now has the database's
+  precision (for example `Decimal(18,5)`, before it was inferred as 38).
+
+**Changed: `focas_agg_shiftwise_stoppages` skips the whole-day copies**
+- The source stores every stoppage twice: under its real shift and as a whole-day copy (`Shift` = `DAY`, `ShiftID` = 4). Only the
+  real-shift rows are read (`source.filter`); the shift cutting rebuilds the full duration. This removes about 29,000 `duplicate_key`
+  exceptions.
 
 **New: FOCAS aggregation tables (`focas_core`)**
 - Five new mappings: `focas_agg_shiftwise_summary`, `focas_agg_shiftwise_stoppages`, `focas_agg_runtime_data`,
