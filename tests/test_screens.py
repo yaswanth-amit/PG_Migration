@@ -289,6 +289,20 @@ def test_field_autodata_has_only_the_date_range_and_no_window_options(monkeypatc
     assert not any(e.label.startswith("Window options") for e in at.expander)
 
 
+def test_a_run_refused_by_the_run_lock_is_explained_in_plain_words(monkeypatch):
+    from ui.pages import live
+    from pipeline import run_lock
+    text = "ERROR: another migration run is already using this target database (tpm-migration-run-lock). Wait for it to finish."
+    monkeypatch.setattr(live, "current_run", lambda: (None, False, text))
+    at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_LIVE)
+    assert any("Another migration is already running on this target database" in w.value for w in at.warning)
+    assert not any("stopped before it started" in e.value for e in at.error)
+    assert live.ALREADY_RUNNING_TEXT in str(run_lock.RunInProgressError("another migration run is already using this target database"))
+    monkeypatch.setattr(live, "current_run", lambda: (None, False, "Traceback: boom"))
+    at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_LIVE)
+    assert any("stopped before it started" in e.value for e in at.error)                  # any other early exit stays an error
+
+
 def test_the_live_page_before_any_run(monkeypatch):
     at = open_page(main_app(monkeypatch), PAGE_LIVE)
     assert any("No run yet" in i.value for i in at.info)
@@ -304,6 +318,26 @@ def test_the_developer_main_screen_has_four_pages_the_table_choice_and_window_op
     assert not any(n.key == "days" for n in at.number_input)                  # autodata not selected yet
     at.checkbox(key="sel_autodata").check().run()
     assert any(n.key == "days" for n in at.number_input) and any(n.key == "max_windows_real" for n in at.number_input)
+
+
+def test_the_schema_dropdown_only_shows_that_schemas_tables_and_keeps_what_is_ticked(monkeypatch):
+    ms = load_mappings()
+    at = main_app(monkeypatch, ROLE_DEV)
+    schemas = {(m.raw.get("target") or {}).get("schema") for m in ms.tables.values()}
+    box = at.selectbox(key="schema_view")
+    assert box.options[0] == "All schemas (%d tables)" % len(ms.tables)
+    assert len(box.options) == len(schemas) + 1                                # every schema, plus "All schemas"
+    own = {n for n, m in ms.tables.items() if m.raw["target"]["schema"] == "focas_core"}
+    at.checkbox(key="sel_customer_information").check().run()                 # ticked while everything is shown
+    at.selectbox(key="schema_view").select("focas_core").run()
+    shown = {c.key[4:] for c in at.checkbox if c.key and c.key.startswith("sel_")}
+    assert shown == own                                                        # only that schema is listed
+    assert not any(c.value for c in at.checkbox if c.key and c.key.startswith("sel_"))        # and nothing got ticked by choosing it
+    at.button(key="select_all").click().run()                                  # "Select all in focas_core": the shown ones only
+    assert {c.key[4:] for c in at.checkbox if c.key and c.key.startswith("sel_") and c.value} == own
+    at.selectbox(key="schema_view").select("All schemas").run()
+    ticked = {c.key[4:] for c in at.checkbox if c.key and c.key.startswith("sel_") and c.value}
+    assert ticked == own | {"customer_information"}                            # the hidden choice came back
 
 
 def test_the_developer_can_open_mapping_and_history(monkeypatch):
@@ -658,3 +692,66 @@ def test_the_role_is_remembered_but_never_the_password(tmp_path):
     assert roles.remembered_role(f) == ROLE_FIELD
     f.write_text("not json")
     assert roles.remembered_role(f) is None
+
+def _running_snapshot(tmp_path, status_override=None):
+    from pipeline.progress import ProgressReporter
+    reporter = ProgressReporter(tmp_path / "progress_20260101_000000.json")
+    reporter.start_run("run-1", "real", ["autodata"])
+    reporter.table_started("autodata")
+    snap = dict(reporter.state)
+    if status_override:
+        snap["status"] = status_override
+    return reporter, snap
+
+
+def test_the_stop_button_shows_for_a_run_this_browser_did_not_start_and_writes_the_stop_request(monkeypatch, tmp_path):
+    from ui.pages import live
+    reporter, snap = _running_snapshot(tmp_path)
+    monkeypatch.setattr(live, "current_run", lambda: (snap, True, None))      # no "proc" in this session: started elsewhere
+    monkeypatch.setattr(live, "watched_path", lambda: reporter.path)
+    at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_LIVE)
+    assert "proc" not in at.session_state
+    labels = [b.label for b in at.button]
+    assert "Stop after the current window" in labels and "Stop immediately" in labels
+    assert next(b for b in at.button if b.label == "Stop immediately").disabled          # needs the confirmation tick
+    assert not reporter.stop_requested()
+    button(at, "Stop after the current window").click().run()
+    assert reporter.stop_requested()                                                      # the run will see this file
+    assert any("Stop requested" in i.value for i in at.info)
+    at.run()                                                                              # the next refresh
+    assert "Stop after the current window" not in [b.label for b in at.button]            # asked once: no second button
+
+
+def test_a_stop_request_made_earlier_shows_again_after_a_reload_and_there_is_no_stop_button_for_a_finished_or_starting_run(monkeypatch, tmp_path):
+    from ui.pages import live
+    from pipeline.progress import request_stop
+    reporter, snap = _running_snapshot(tmp_path)
+    request_stop(reporter.path)
+    monkeypatch.setattr(live, "current_run", lambda: (snap, True, None))
+    monkeypatch.setattr(live, "watched_path", lambda: reporter.path)
+    at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_LIVE)
+    assert any("Stop requested" in i.value for i in at.info)
+    for status, active in (("starting", True), ("completed", False)):
+        _, other = _running_snapshot(tmp_path, status)
+        monkeypatch.setattr(live, "current_run", lambda other=other, active=active: (other, active, None))
+        at = open_page(main_app(monkeypatch, ROLE_DEV), PAGE_LIVE)
+        assert not any("Stop" in b.label for b in at.button)
+
+
+def test_stop_immediately_ends_a_run_this_page_did_not_start_by_its_process_id(monkeypatch, tmp_path):
+    import os
+    import signal
+    _, snap = _running_snapshot(tmp_path)
+    snap["pid"] = 424242
+    killed = []
+    monkeypatch.setattr(services, "pid_is_running", lambda pid: True)
+    monkeypatch.setattr(services, "mark_running_as_stopped", lambda: None)
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    stopped, message = services.stop_run_now(snap, None)
+    assert stopped and killed == [(424242, signal.SIGTERM)] and "rolled back" in message
+    killed.clear()
+    monkeypatch.setattr(services, "pid_is_running", lambda pid: False)                   # already gone: kill nothing
+    assert services.stop_run_now(snap, None)[0] is False and killed == []
+    monkeypatch.setattr(services, "pid_is_running", lambda pid: True)
+    own = dict(snap, pid=os.getpid())
+    assert services.stop_run_now(own, None)[0] is False and killed == []                 # never this page's own process

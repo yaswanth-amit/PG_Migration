@@ -24,27 +24,48 @@ REHEARSAL_ENABLED = False
 def selected_tables(ctx) -> set[str]:
     if not ctx.dev:
         return set(ctx.remaining)          # field: whatever is not in the target yet, in dependency order
-    return {n for n in ctx.names if st.session_state.get(f"sel_{n}")}
+    ss = st.session_state
+    hidden, picked = ss.get("_hidden", set()), ss.get("_picked", {})
+    # a table that the schema filter hides has no checkbox this run, so its choice is kept in `_picked`
+    return {n for n in ctx.names if (picked.get(n) if n in hidden else ss.get(f"sel_{n}"))}
+
+
+def _mark(name : str , value : bool) -> None:
+    """Tick or untick a table (its checkbox and the copy that survives the schema filter)."""
+    st.session_state[f"sel_{name}"] = value
+    st.session_state.setdefault("_picked", {})[name] = value
 
 
 def _select_all(names):
     for n in names:
-        st.session_state[f"sel_{n}"] = True
+        _mark(n, True)
 
 
 def _clear_all(names):
     for n in names:
-        st.session_state[f"sel_{n}"] = False
+        _mark(n, False)
 
 
 def _select_masters(ms, names):
     for n in names:
-        st.session_state[f"sel_{n}"] = "batching" not in ms.tables[n].raw
+        _mark(n, "batching" not in ms.tables[n].raw)
 
 
 def _add_required(ctx):
     for n in with_dependencies(selected_tables(ctx), ctx.ms.tables, ctx.completed):
-        st.session_state[f"sel_{n}"] = True
+        _mark(n, True)
+
+
+ALL = "All schemas"
+
+
+def _schemas(ctx) -> dict[str, list[str]]:
+    """The target schemas of the mapped tables, each with its tables (the schema a table is loaded into)."""
+    out : dict[str, list[str]] = {}
+    for n in ctx.names:
+        schema = (ctx.ms.tables[n].raw.get("target") or {}).get("schema") or "public"
+        out.setdefault(schema, []).append(n)
+    return dict(sorted(out.items()))
 
 
 def _row_counts(ctx, row : dict) -> tuple[str, str]:
@@ -62,13 +83,32 @@ def _row_counts(ctx, row : dict) -> tuple[str, str]:
 def _dev_chooser(ctx) -> list[str]:
     """Developer: tick the tables. Returns the selection errors."""
     st.markdown("#### Choose the tables")
-    b1, b2, b3, b4 = st.columns([1.2, 0.9, 1.5, 2])
-    b1.button("Select all", on_click=_select_all, args=(ctx.names,))
-    b2.button("Clear", on_click=_clear_all, args=(ctx.names,))
+    ss = st.session_state
+    schemas = _schemas(ctx)
+    if ss.get("schema_view", ALL) != ALL and ss["schema_view"] not in schemas:
+        ss["schema_view"] = ALL                              # a schema that is not in this list any more
+    st.selectbox("Schema", [ALL, *schemas], key="schema_view",
+                 format_func=lambda x: f"All schemas ({len(ctx.names)} tables)" if x == ALL else f"{x} ({len(schemas[x])} tables)",
+                 help="Show only the tables loaded into one schema. It only filters the list: it never ticks or unticks a table, "
+                      "and the tables you ticked stay ticked when they are hidden.")
+    shown = ss["schema_view"]
+    visible = [n for n in ctx.names if shown == ALL or n in schemas[shown]]
+    hidden = [n for n in ctx.names if n not in visible]
+
+    scope = "" if shown == ALL else f" in {shown}"
+    b1, b2, b3, b4 = st.columns([1.5, 1.2, 1.5, 2])
+    b1.button(f"Select all{scope}", on_click=_select_all, args=(visible,), key="select_all")
+    b2.button(f"Clear{scope}", on_click=_clear_all, args=(visible,), key="clear_all")
     b3.button("Masters only", on_click=_select_masters, args=(ctx.ms, ctx.names),
-              help="Every table except the large history tables.")
+              help="Every table except the large history tables (all schemas).")
     b4.button("Add required tables", on_click=_add_required, args=(ctx,),
               help="Also select the tables that your selection depends on and that are not migrated yet.")
+    for n in visible:                                       # a table that was hidden comes back with the choice it had
+        if n in ss.get("_hidden", set()):
+            ss[f"sel_{n}"] = ss.get("_picked", {}).get(n, False)
+    hidden_ticked = len([n for n in hidden if ss.get("_picked", {}).get(n, ss.get(f"sel_{n}"))])
+    st.caption(f"Showing {len(visible)} of {len(ctx.names)} tables."
+               + (f" {hidden_ticked} ticked table(s) are hidden by this filter." if hidden_ticked else ""))
 
     widths = [0.5, 0.5, 3.1, 2.3, 2.2, 1.4, 1.4]                    # the mapping page shows source -> target
     with st.container(height=360):                                  # scrolls inside, so the page does not grow
@@ -76,7 +116,7 @@ def _dev_chooser(ctx) -> list[str]:
         for cell, label in zip(header, ["", "#", "Table", "Needs", "Status", "In source", "In target"]):
             cell.markdown(f"<span style='font-size:.72rem;letter-spacing:.07em;text-transform:uppercase;"
                           f"font-weight:700;color:#64748b'>{label}</span>", unsafe_allow_html=True)
-        for row in services.mapping_table_rows(ctx.ms, ctx.status):
+        for row in (r for r in services.mapping_table_rows(ctx.ms, ctx.status) if r["name"] in visible):
             cells = st.columns(widths)
             cells[0].checkbox(f"select {row['name']}", key=f"sel_{row['name']}", label_visibility="collapsed")
             cells[1].write(row["order"])
@@ -88,6 +128,10 @@ def _dev_chooser(ctx) -> list[str]:
             cells[5].write(source_rows)
             cells[6].write(target_rows)
 
+    picked = ss.setdefault("_picked", {})
+    for n in visible:                                      # remember what is ticked, for when a filter hides the table
+        picked[n] = bool(ss.get(f"sel_{n}"))
+    ss["_hidden"] = set(hidden)
     st.caption("In source / In target: the rows in the two databases right now (counted again every few minutes; "
                "\"Check again\" below recounts). A table can load a different number than the source holds: repeated keys are "
                "merged, rows without a master are held back, and some tables are grouped or add rows.")

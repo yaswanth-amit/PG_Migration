@@ -5,7 +5,30 @@ import streamlit as st
 from ui import components as view
 from ui import services
 from ui.pages import result
-from ui.run_watch import current_run, draw_run
+from ui.run_watch import current_run, draw_run, watched_path
+
+ALREADY_RUNNING_TEXT = "another migration run is already using this target database"     # pipeline.run_lock
+
+
+def stop_controls(snap, path) -> None:
+    """Stop buttons for a run that is going. They depend on the run (its progress file and process id), not on
+    which browser tab or PC started it, so they stay the same after a reload or from another page."""
+    asked = services.stop_requested(path)
+    if not asked and st.button("Stop after the current window", key="stop",
+                               help="Finishes the window (or table) the run is in, then stops. Nothing is cut in half."):
+        asked = services.request_stop(path)
+        if not asked:
+            st.error("The stop request could not be written. Use the immediate stop below.")
+    if asked:
+        st.info("**Stop requested.** The run finishes the window it is in (a large one can take a few minutes) and then "
+                "stops. Everything finished so far stays. Press Start later to continue where it stopped.")
+    with st.expander("Stop immediately (only if the run is stuck)"):
+        st.caption("Ends the run at once. The window being loaded is rolled back by the database, so nothing half-loaded "
+                   "stays, but the work of that window is lost.")
+        sure = st.checkbox("I understand", key="stop_now_sure")
+        if st.button("Stop immediately", key="stop_now", disabled=not sure):
+            stopped, message = services.stop_run_now(snap, st.session_state.get("proc"))
+            (st.warning if stopped else st.error)(message)
 
 
 def render(ctx) -> None:
@@ -14,20 +37,20 @@ def render(ctx) -> None:
         snap, active, launch_error = current_run()
         if snap is None:
             if launch_error:
-                st.error("The run stopped before it started. Output:")
+                if ALREADY_RUNNING_TEXT in launch_error:
+                    st.warning("**Another migration is already running on this target database** (started from another page, "
+                               "another PC or the command line). This one did not start and changed nothing. Wait for the other "
+                               "run to finish; do not start a second one.")
+                else:
+                    st.error("The run stopped before it started. Output:")
                 st.code(launch_error, language="text")
             else:
                 st.info("No run yet. Press Start on the Migrate page. The progress, the stages and the row counts "
                         "appear here live.")
         else:
             draw_run(snap, "banner", detail=True)
-            process = st.session_state.get("proc")
-            if process is not None and process.poll() is None:
-                if st.button("Stop the run", key="stop"):
-                    process.terminate()
-                    problem = services.mark_running_as_stopped()
-                    st.warning("Stopped. The open transaction was rolled back by the database."
-                               + (f" {problem}" if problem else ""))
+            if active and snap.get("status") == "running":      # not while it is still starting: nothing to stop yet
+                stop_controls(snap, watched_path())
             st.markdown("#### Tables")
             st.markdown(view.table_rows(snap), unsafe_allow_html=True)
 

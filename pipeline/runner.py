@@ -6,6 +6,7 @@ chain of selected tables runs in ONE transaction, so a child table sees the pare
 A real run commits table by table (and window by window for autodata).
 """
 import traceback
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -28,6 +29,17 @@ from pipeline.progress import NOT_IN_SOURCE, NULL_PROGRESS
 from pipeline.schema_adapt import adapt_to_source, list_source_columns, source_table_exists, table_exists
 from pipeline.target_schema import read_target_schema, read_unique_keys
 from pipeline.transform import TransformContext, TransformResult, duplicate_key_sets, transform_batch
+
+
+class RunStopped(Exception):
+    """The operator asked for a clean stop (the Stop button). Raised only BETWEEN windows and tables, so no
+    transaction is cut in half: everything finished so far stays, and a later run continues from there."""
+
+
+def _check_stop(options : "RunOptions") -> None:
+    progress = options.progress
+    if progress is not None and progress.stop_requested():
+        raise RunStopped("stopped by the operator")
 
 
 class SelectionError(ValueError):
@@ -256,6 +268,7 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
     outcomes : list[TableOutcome] = []
     step_outcomes : list[StepOutcome] = []
     failed : set[str] = set()
+    stopped = False
     load_time = datetime.now()
 
     try:
@@ -272,6 +285,12 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
             tgt_conn.execute("SELECT 1")
 
         for name in order:
+            try:
+                _check_stop(options)                  # before the next table starts
+            except RunStopped:
+                stopped = True
+                log.warning("stop requested: %s and the tables after it were not started", name)
+                break
             m = ms.tables[name]
             outcome = TableOutcome(name=name)
             outcomes.append(outcome)
@@ -336,6 +355,15 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
                                             outcome.rows_excepted, outcome.windows_done or None)
                     log.info("finished: read=%d loaded=%d exceptions=%d status=%s",
                              outcome.rows_read, outcome.rows_loaded, outcome.rows_excepted, outcome.status)
+                except RunStopped:                 # stopped between two windows: the finished windows stay
+                    stopped = True
+                    reason = (f"stopped by the operator after {outcome.windows_done} of {outcome.windows_total} windows; "
+                              "run again to continue" if outcome.windows_total else "stopped by the operator")
+                    outcome.status, outcome.error = "cancelled", reason
+                    tracker.skip_table(run_id, name, reason)
+                    progress.table_finished(name, "cancelled", outcome.rows_read, outcome.rows_loaded,
+                                            outcome.rows_excepted, outcome.windows_done or None, reason)
+                    log.warning("%s", reason)
                 except Exception as e:             # noqa: BLE001 - one table failing must not stop the independent ones
                     outcome.status, outcome.error = "failed", safe_error(e)
                     failed.add(name)
@@ -345,10 +373,12 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
                     log.error("failed: %s", outcome.error)
                     log.debug("stack (no values): %s", "".join(traceback.format_tb(e.__traceback__)))
                 outcome.seconds = (datetime.now() - started).total_seconds()
+            if stopped:
+                break
 
         # the final steps run last, on the data the tables above have just loaded
         steps = final_steps or []                 # the caller passes final_steps.load_final_steps()
-        if steps:
+        if steps and not stopped:
             progress.phase("final steps")
             done = set(tracker.completed_tables()) | {o.name for o in outcomes if o.status in ("completed", "completed_with_exceptions")}
             step_outcomes = run_final_steps(tgt_conn, steps, done, real, log, safe_error)
@@ -368,7 +398,9 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
             tgt_conn.rollback()                   # a rehearsal never keeps anything
             log.info("rehearsal rolled back: nothing was kept")
 
-    if any(o.status in ("failed", "blocked") for o in outcomes) or any(s.status == "failed" for s in step_outcomes):
+    if stopped:
+        status = "cancelled"
+    elif any(o.status in ("failed", "blocked") for o in outcomes) or any(s.status == "failed" for s in step_outcomes):
         status = "failed"
     elif any(o.rows_excepted for o in outcomes):
         status = "completed_with_exceptions"
@@ -527,6 +559,46 @@ def _plan_totals(ms , order , options , src_conn , tgt_conn , tracker , real) ->
     return totals
 
 
+def _reloaded_range(m , options , src_conn , tgt_conn):
+    """(low, high, null_window): the dates a FULL reload of this table would delete and load again, planned exactly like the windows
+    of a run, but over the whole source (--from, --to and --max-windows do not narrow it). Half-open: low <= time < high."""
+    full = dataclasses.replace(options, start=None, end=None, max_windows=None)
+    windows = _plan_windows(m, full, src_conn, tgt_conn)[0]
+    timed = [w for w in windows if w[0] is not None]
+    low = min(s for s, _ in timed) if timed else None
+    high = max(e for _, e in timed) if timed else None
+    return low, high, any(s is None for s, _ in windows)
+
+
+def _check_fresh_window_start(m , options , src_conn , tgt_conn , tracker , log) -> None:
+    """A windowed table is started from the first window (nothing finished earlier counts, or Resume is off).
+
+    * Empty target: nothing to protect.
+    * Rows in the target and an earlier real run of this tool completed windows of it: the rows are its own. Each window deletes
+      its own dates and loads them again, so a repeat or a full reload needs no truncate. But a row that no window would delete
+      (a date before the first window, from the end of the last one on, or no date without a window for it) is not part of this
+      source: it would stay mixed into the migrated data, so the run refuses until it is cleared.
+    * Rows in the target and no completed window in the history: nobody knows where the rows come from (a live service, a test, a
+      manual load). The window delete would remove them without a trace, so the run refuses."""
+    schema, table = ld.target_schema_name(m), m.tgt_table
+    name = f"{schema}.{table}"
+    if not ld.table_has_rows(tgt_conn, schema, table):
+        return
+    if not tracker.completed_windows(m.name):
+        raise ld.TargetNotEmptyError(
+            f"{name} already contains rows, and no earlier real run of this tool has completed a window of it, so the rows are "
+            f"not known to be migrated rows. Refusing to delete or mix them. If they are old or test data, clear the table first.")
+    low, high, null_window = _reloaded_range(m, options, src_conn, tgt_conn)
+    count, first, last = ld.rows_outside_range(tgt_conn, schema, table, ld.window_target_column(m), low, high, null_window)
+    if count:
+        span = "without a time" if first is None else f"dated {first} to {last}"
+        reload_range = "no dated window" if low is None else f"{low} to {high}"
+        raise ld.TargetNotEmptyError(
+            f"{name} holds {count:,} row(s) {span} that this migration would not reload (it reloads {reload_range}). They are not "
+            f"part of this source, so they would stay mixed into the migrated data. Clear them (or the table) first.")
+    log.warning("%s already holds rows of an earlier run: every window deletes its own dates and loads them again", name)
+
+
 def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker , run_id , log , real):
     progress = options.progress if options.progress is not None else NULL_PROGRESS
     windows, how, start, end, column = _plan_windows(m, options, src_conn, tgt_conn)
@@ -542,7 +614,7 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
         except Exception:                          # noqa: BLE001 - the estimate stays
             pass
     if real and not done:
-        ld.assert_target_empty(tgt_conn, ld.target_schema_name(m), m.tgt_table)
+        _check_fresh_window_start(m, options, src_conn, tgt_conn, tracker, log)
 
     lookback = ex.compute_icd_lookback(src_conn, m) if "is_icd" in ex.derived_columns(m) else None
     if lookback is not None:
@@ -567,6 +639,7 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
 
     expected_total = 0
     for number, (w_start, w_end) in enumerate(windows, start=1):
+        _check_stop(options)                       # between windows: the one just finished is already committed
         where, params = ex.window_condition(column, w_start, w_end)
         window_label = f"{number}/{len(windows)} {w_start}..{w_end}"
 

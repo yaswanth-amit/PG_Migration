@@ -6,11 +6,13 @@
   python main.py run  --tables all --mode real --confirm-target <target db name>   real migration
 
 Exit codes: 0 finished, 1 a table failed, 2 bad request (selection, options, missing confirmation),
-3 the migration tracking schema is missing in the target database.
+3 the migration tracking schema is missing in the target database,
+4 another migration run already holds the lock for this target database.
 """
 import argparse
 import os
 import sys
+from contextlib import ExitStack
 from datetime import datetime, time
 
 from pipeline.connections import _load_dotenv
@@ -19,7 +21,7 @@ from pipeline.mapping_config import MappingSet, load_mappings
 from pipeline.planner import plan_run, validate_selection, dependents
 from pipeline.runner import RunOptions, SelectionError, run_migration
 
-EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_NO_TRACKING_SCHEMA = 0, 1, 2, 3
+EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_NO_TRACKING_SCHEMA, EXIT_ALREADY_RUNNING, EXIT_STOPPED = 0, 1, 2, 3, 4, 5
 REHEARSAL_DEFAULT_WINDOWS = 2
 DEFAULT_BATCH_SIZE, MIN_BATCH_SIZE, MAX_BATCH_SIZE = 50_000, 1_000, 1_000_000
 
@@ -162,9 +164,18 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
         return EXIT_BAD_REQUEST
 
     import psycopg
+    from pipeline.run_lock import RunInProgressError, run_lock
     from pipeline.tracking import NullTracker, Tracker
 
-    with source_connection() as src, target_connection() as tgt, target_connection() as tracking_conn:
+    with ExitStack() as stack:
+        try:                                              # first: one run at a time, before any work
+            stack.enter_context(run_lock())
+        except RunInProgressError as e:
+            print("ERROR:", e)
+            return EXIT_ALREADY_RUNNING
+        src = stack.enter_context(source_connection())
+        tgt = stack.enter_context(target_connection())
+        tracking_conn = stack.enter_context(target_connection(application_name="tpm-migration-tracker"))
         if args.no_tracking:
             tracker = NullTracker()
         else:
@@ -186,6 +197,8 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
             return EXIT_BAD_REQUEST
 
     print_summary(result)
+    if result.status == "cancelled":                  # stopped on request: not a failure, but not finished either
+        return EXIT_STOPPED
     return EXIT_OK if result.status != "failed" else EXIT_FAILED
 
 

@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 import polars as pl
-from psycopg import sql
+from psycopg import errors, sql
 
 from pipeline.mapping_config import TableMapping
 from pipeline.target_schema import DEFAULT_SEQUENCE
@@ -18,6 +18,28 @@ REPORT_DIR = BASE_DIR / "reports"
 
 class TargetNotEmptyError(RuntimeError):
     """The target table already holds rows, so a plain load would mix old and new data."""
+
+
+class TargetBusyError(RuntimeError):
+    """Another session holds a lock on the target table that does not let this load start (lock_timeout ran out)."""
+
+
+def lock_target_table(conn , schema : str , table : str) -> None:
+    """Take SHARE ROW EXCLUSIVE on the target table for the rest of this transaction (it ends with the commit or rollback).
+
+    Why: "the table is empty" and "delete the window, then load it" are check-then-act. This lock keeps every other writer
+    (a live service, a person with a script, a second tool) from inserting or deleting between the check and the load.
+    It lets everybody READ the table. It does not wait for ever: the session's lock_timeout (30 s by default) ends the wait,
+    and the load then fails with a clear message instead of queueing everyone behind it. Take it first in the transaction,
+    before the check, so a plain load never holds row locks while it waits for the table lock."""
+    query = sql.SQL("LOCK TABLE {tbl} IN SHARE ROW EXCLUSIVE MODE").format(tbl=sql.Identifier(schema, table))
+    try:
+        with conn.cursor() as cur:
+            cur.execute(query)
+    except errors.LockNotAvailable:
+        raise TargetBusyError(
+            f"{schema}.{table} is in use by another session (it holds a lock that blocks a load), and the wait for the lock "
+            f"ran out. Stop the writer of this table, or retry when it is quiet. Nothing was changed.") from None
 
 
 @dataclass
@@ -52,12 +74,36 @@ def copy_dataframe(conn , schema : str , table : str , df : pl.DataFrame) -> int
     return df.height
 
 
-def assert_target_empty(conn , schema : str , table : str) -> None:
+def table_has_rows(conn , schema : str , table : str) -> bool:
     query = sql.SQL("SELECT EXISTS (SELECT 1 FROM {tbl})").format(tbl=sql.Identifier(schema, table))
     with conn.cursor() as cur:
         cur.execute(query)
-        if cur.fetchone()[0]:
-            raise TargetNotEmptyError(f"{schema}.{table} already contains rows; refusing to load into it.")
+        return bool(cur.fetchone()[0])
+
+
+def assert_target_empty(conn , schema : str , table : str) -> None:
+    if table_has_rows(conn, schema, table):
+        raise TargetNotEmptyError(f"{schema}.{table} already contains rows; refusing to load into it.")
+
+
+def rows_outside_range(conn , schema : str , table : str , column : str , low : datetime | None ,
+                       high : datetime | None , null_window : bool) -> tuple[int, datetime | None, datetime | None]:
+    """(count, earliest, latest) of the target rows that NO window of a full reload would delete: the rows before `low`, from `high`
+    on (the range is half-open, like the windows), and the rows without a time when there is no window for them.
+    low = high = None means the source has no dated rows at all: every dated row is outside."""
+    col = sql.Identifier(column)
+    if low is None:
+        parts, params = [sql.SQL("{c} IS NOT NULL").format(c=col)], ()
+    else:
+        parts, params = [sql.SQL("{c} < %s OR {c} >= %s").format(c=col)], (low, high)
+    if not null_window:
+        parts.append(sql.SQL("{c} IS NULL").format(c=col))
+    query = sql.SQL("SELECT count(*), min({c}), max({c}) FROM {tbl} WHERE ").format(
+        c=col, tbl=sql.Identifier(schema, table)) + sql.SQL(" OR ").join(sql.SQL("({})").format(p) for p in parts)
+    with conn.cursor() as cur:
+        cur.execute(query, params)
+        count, first, last = cur.fetchone()
+    return int(count), first, last
 
 
 def sequence_name(default_expr : str | None) -> str | None:
@@ -132,6 +178,7 @@ def load_table(conn , m : TableMapping , ctx : TransformContext , results : Iter
     if manage_transaction:
         conn.commit()                     # end any read transaction opened earlier
     try:
+        lock_target_table(conn, schema, table)
         if require_empty:
             assert_target_empty(conn, schema, table)
 
@@ -225,6 +272,7 @@ def load_window(conn , m : TableMapping , ctx : TransformContext , results : Ite
     if manage_transaction:
         conn.commit()
     try:
+        lock_target_table(conn, schema, table)
         summary.rows_deleted = delete_window(conn, schema, table, time_column, start, end)
 
         for result in results:

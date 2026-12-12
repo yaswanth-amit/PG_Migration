@@ -92,7 +92,10 @@ class Harness:
                  fail_references=False):
         self.loaded = []            # (table, kwargs)
         self.windows_loaded = []    # (window_no, start, end, rehearse)
-        self.asserted_empty = []
+        self.checked_target = []            # tables whose target was looked at before a fresh start
+        self.target_rows = False            # does the target already hold rows?
+        self.outside = (0, None, None)      # rows no window of a full reload would delete: (count, earliest, latest)
+        self.range_checks = []
         self.hook_calls = []
         self.fail_table, self.fail_window = fail_table, fail_window
         self.rows_loaded = rows_loaded
@@ -171,7 +174,15 @@ class Harness:
         return 0 if tracker_self.frame is None else tracker_self.frame.height
 
     def assert_target_empty(self, conn, schema, table):
-        self.asserted_empty.append(table)
+        self.checked_target.append(table)
+
+    def table_has_rows(self, conn, schema, table):
+        self.checked_target.append(table)
+        return self.target_rows
+
+    def rows_outside_range(self, conn, schema, table, column, low, high, null_window):
+        self.range_checks.append((table, column, low, high, null_window))
+        return self.outside
 
     # ---- run
     def run(self, tables, mode="rehearsal", tracker=None, **option_kwargs):
@@ -190,6 +201,8 @@ class Harness:
             stack.enter_context(mock.patch.object(ld, "load_table", self.load_table))
             stack.enter_context(mock.patch.object(ld, "load_window", self.load_window))
             stack.enter_context(mock.patch.object(ld, "assert_target_empty", self.assert_target_empty))
+            stack.enter_context(mock.patch.object(ld, "table_has_rows", self.table_has_rows))
+            stack.enter_context(mock.patch.object(ld, "rows_outside_range", self.rows_outside_range))
             stack.enter_context(mock.patch.object(ld, "window_has_rows", self.window_has_rows))
             stack.enter_context(mock.patch.object(da.DownAggregate, "load", self.down_load))
             stack.enter_context(mock.patch.object(mt.MaxTimeTracker, "seed_from_target", lambda *a, **k: 0))
@@ -366,20 +379,20 @@ def test_a_custom_window_size_is_used():
     assert planned[0] == (JAN1, datetime(2026, 1, 31))
 
 
-def test_a_fresh_real_run_requires_an_empty_target():
+def test_a_fresh_real_run_looks_at_the_target_first_and_loads_an_empty_one():
     h = Harness()
     h.run(["autodata"], mode="real", tracker=autodata_tracker())
-    assert h.asserted_empty == ["autodata"]
+    assert h.checked_target == ["autodata"]
     assert all(not w[3] for w in h.windows_loaded)                       # not rehearsals
     assert [c[:3] for c in h.hook_calls] == [("window", 1, 2), ("window", 2, 2), ("window", 3, 2)]
 
 
-def test_a_resumed_run_skips_completed_windows_and_does_not_demand_an_empty_target():
+def test_a_resumed_run_skips_completed_windows_and_does_not_check_the_target():
     h = Harness()
     tracker = autodata_tracker(windows={(JAN1, JAN16)})
     r = h.run(["autodata"], mode="real", tracker=tracker)
     assert [w[0] for w in h.windows_loaded] == [2, 3]
-    assert h.asserted_empty == []
+    assert h.checked_target == [] and h.range_checks == []
     assert r.outcomes[0].windows_done == 3
 
 
@@ -388,7 +401,7 @@ def test_history_is_not_trusted_when_the_target_no_longer_holds_the_window():
     h.target_has_window = False                  # the target was emptied after the earlier run
     h.run(["autodata"], mode="real", tracker=autodata_tracker(windows={(JAN1, JAN16)}))
     assert [w[0] for w in h.windows_loaded] == [1, 2, 3]
-    assert h.asserted_empty == ["autodata"]
+    assert h.checked_target == ["autodata"]
 
 
 def test_autodata_batches_are_logical_months_by_default_and_fixed_days_when_asked():
@@ -426,7 +439,50 @@ def test_progress_totals_still_known_when_the_logical_windows_cannot_be_planned_
 def test_resume_can_be_switched_off():
     h = Harness()
     h.run(["autodata"], mode="real", tracker=autodata_tracker(windows={(JAN1, JAN16)}), resume=False)
-    assert [w[0] for w in h.windows_loaded] == [1, 2, 3] and h.asserted_empty == ["autodata"]
+    assert [w[0] for w in h.windows_loaded] == [1, 2, 3] and h.checked_target == ["autodata"]
+
+
+# ---- a full reload or a retry of a windowed table whose target already holds rows
+def test_rows_of_an_earlier_run_are_reloaded_window_by_window_without_a_truncate():
+    h = Harness()
+    h.target_rows = True                                                    # an earlier run left its rows
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(windows={(JAN1, JAN16)}), resume=False)
+    assert r.outcomes[0].status == "completed" and [w[0] for w in h.windows_loaded] == [1, 2, 3]     # every window, none skipped
+    assert h.range_checks == [("autodata", "st_time", JAN1, datetime(2026, 1, 31), True)]            # the whole planned range, and the NULL window
+
+
+def test_rows_nobody_knows_are_not_deleted_or_mixed():
+    h = Harness()
+    h.target_rows = True                                                    # rows, but no completed window in the history
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker())
+    assert r.outcomes[0].status == "failed" and h.windows_loaded == [] and h.range_checks == []
+    assert "no earlier real run of this tool has completed a window" in r.outcomes[0].error
+    assert "autodata" in r.outcomes[0].error
+
+
+def test_rows_outside_every_window_stop_the_reload_and_say_where_they_are():
+    h = Harness()
+    h.target_rows = True
+    h.outside = (1234, datetime(2019, 5, 1), datetime(2026, 3, 9))
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(windows={(JAN1, JAN16)}), resume=False)
+    assert r.outcomes[0].status == "failed" and h.windows_loaded == []
+    error = r.outcomes[0].error
+    assert "1,234 row(s) dated 2019-05-01 00:00:00 to 2026-03-09 00:00:00" in error and "would not reload" in error
+
+
+def test_the_range_checked_is_the_whole_source_whatever_range_or_window_limit_this_run_has():
+    h = Harness()
+    h.target_rows = True
+    h.run(["autodata"], mode="real", tracker=autodata_tracker(windows={(JAN1, JAN16)}), resume=False,
+          start=datetime(2026, 1, 10), end=datetime(2026, 1, 12), max_windows=1)
+    assert h.range_checks[0][2:4] == (JAN1, datetime(2026, 1, 31))          # not narrowed to the 10th..12th
+
+
+def test_a_rehearsal_does_not_touch_the_target_check():
+    h = Harness()
+    h.target_rows = True
+    h.run(["autodata"], tracker=autodata_tracker())
+    assert h.checked_target == [] and h.range_checks == []
 
 
 def test_a_failing_window_stops_the_table_and_is_recorded():
@@ -487,3 +543,62 @@ def test_the_down_rows_of_each_window_are_read_for_the_production_summary():
           max_windows=2)
     assert len(h.down_loads) == len(h.windows_loaded) >= 1
     assert {name for name, _, _ in h.down_loads} == {"ShiftDownTimeDetails"}
+
+
+# ---------------------------------------------------------------- clean stop (the Stop button)
+def _stoppable(tmp_path, stop_after_window=None):
+    """A real progress reporter and a harness whose load_window asks for a stop after the given window."""
+    from pipeline.progress import ProgressReporter, request_stop
+    progress = ProgressReporter(tmp_path / "progress_x.json")
+    h = Harness()
+    original = h.load_window
+
+    def load_window(conn, m, ctx, results, window_no, start, end, **kwargs):
+        summary = original(conn, m, ctx, results, window_no, start, end, **kwargs)
+        if window_no == stop_after_window:
+            request_stop(progress.path)
+        return summary
+    h.load_window = load_window
+    return h, progress
+
+
+def test_a_stop_request_finishes_the_current_window_and_goes_no_further(tmp_path):
+    h, progress = _stoppable(tmp_path, stop_after_window=1)
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(), progress=progress)
+    assert [w[0] for w in h.windows_loaded] == [1]                  # window 1 was finished, 2 and 3 never started
+    assert r.status == "cancelled" and r.outcomes[0].status == "cancelled"
+    assert r.outcomes[0].windows_done == 1 and "after 1 of 3 windows" in r.outcomes[0].error
+    assert ("finish_run", "RUN1", "cancelled") in h.tracker.calls
+    assert h.tracker.of("skip_table") and not h.tracker.of("finish_table") and not h.tracker.of("fail_table")
+    assert progress.state["status"] == "cancelled"
+
+
+def test_a_stop_request_before_the_next_table_starts_no_more_tables(tmp_path):
+    from pipeline.progress import ProgressReporter, request_stop
+    progress = ProgressReporter(tmp_path / "progress_x.json")
+    h = Harness()
+    original = h.load_table
+
+    def load_table(conn, m, ctx, results, **kwargs):
+        summary = original(conn, m, ctx, results, **kwargs)
+        request_stop(progress.path)                                  # asked while the first table is loading
+        return summary
+    h.load_table = load_table
+    r = h.run(["customer_information", "component_information"], mode="real", progress=progress)
+    assert len(h.loaded) == 1                                        # the table in flight finished, the next never began
+    assert r.status == "cancelled" and r.outcomes[0].status in ("completed", "completed_with_exceptions")
+
+
+def test_a_stop_request_left_from_an_earlier_run_does_not_stop_the_next_run(tmp_path):
+    from pipeline.progress import ProgressReporter, request_stop
+    progress = ProgressReporter(tmp_path / "progress_x.json")
+    request_stop(progress.path)                                      # a stale file, written before this run began
+    h = Harness()
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(), progress=progress)
+    assert r.status != "cancelled" and [w[0] for w in h.windows_loaded] == [1, 2, 3]
+
+
+def test_a_run_without_a_progress_file_cannot_be_stopped_and_is_unaffected():
+    h = Harness()
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker())
+    assert r.status != "cancelled" and len(h.windows_loaded) == 3

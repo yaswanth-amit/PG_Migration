@@ -207,13 +207,13 @@ def test_window_target_column_is_found_from_the_mapping():
     assert load.window_target_column(window_mapping()) == "st_time"
 
 
-def test_load_window_deletes_the_window_first_then_inserts_then_commits():
+def test_load_window_locks_then_deletes_the_window_then_inserts_then_commits():
     conn = FakeConn()
     start, end = datetime(2026, 1, 1), datetime(2026, 1, 16)
     summary = load.load_window(conn, window_mapping(), context(), [result({"st_time": [start]})],
                                window_no=2, start=start, end=end, report_dir=Path(tempfile.mkdtemp()))
     texts = [s[0] for s in conn.statements]
-    assert texts[0].startswith("DELETE FROM") and texts[1].startswith("COPY")
+    assert texts[0].startswith("LOCK TABLE") and texts[1].startswith("DELETE FROM") and texts[2].startswith("COPY")
     assert summary.rows_deleted == 7 and summary.rows_loaded == 1
     assert conn.events[-1] == "commit"
 
@@ -291,6 +291,49 @@ def test_delete_window_is_half_open_and_has_a_null_window():
     load.delete_window(conn2, "production_core", "autodata", "st_time", None, None)
     assert conn2.statements[0][0] == 'DELETE FROM "production_core"."autodata" WHERE "st_time" IS NULL'
 
+
+
+# ---------------------------------------------------------------- the table lock
+def test_the_table_is_locked_before_it_is_checked_or_written():
+    conn = FakeConn()
+    load.load_table(conn, mapping(), context(), [result({"rework_no": [1], "rework_id": ["a"]})],
+                    report_dir=Path(tempfile.mkdtemp()))
+    texts = [t for t, _ in conn.statements]
+    lock = [i for i, t in enumerate(texts) if t == 'LOCK TABLE "master_data"."rework_information" IN SHARE ROW EXCLUSIVE MODE']
+    assert lock == [0]                                                          # the very first statement of the load
+    assert texts.index(next(t for t in texts if t.startswith("SELECT EXISTS"))) > 0    # the empty check comes after it
+
+
+def test_a_window_is_locked_before_its_rows_are_deleted():
+    conn = FakeConn()
+    load.load_window(conn, window_mapping(), context(), [result({"st_time": [datetime(2026, 1, 1)]})], 1,
+                     datetime(2026, 1, 1), datetime(2026, 1, 16), report_dir=Path(tempfile.mkdtemp()))
+    texts = [t for t, _ in conn.statements]
+    assert texts[0].startswith("LOCK TABLE") and texts[1].startswith("DELETE FROM")
+
+
+def test_a_lock_that_cannot_be_had_stops_the_load_with_a_clear_message_and_changes_nothing():
+    from psycopg import errors
+
+    class BusyCursor(FakeCursor):
+        def execute(self, query, params=()):
+            if "LOCK TABLE" in (query if isinstance(query, str) else query.as_string()):
+                raise errors.LockNotAvailable("canceling statement due to lock timeout")
+            super().execute(query, params)
+
+    class BusyConn(FakeConn):
+        def cursor(self):
+            return BusyCursor(self)
+
+    conn = BusyConn()
+    try:
+        load.load_table(conn, mapping(), context(), [result({"rework_no": [1], "rework_id": ["a"]})],
+                        report_dir=Path(tempfile.mkdtemp()))
+    except load.TargetBusyError as e:
+        assert "master_data.rework_information is in use by another session" in str(e) and "Nothing was changed" in str(e)
+    else:
+        raise AssertionError("the load must stop")
+    assert conn.copied == [] and conn.events[-1] == "rollback"                 # nothing was written, the transaction was ended
 
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]

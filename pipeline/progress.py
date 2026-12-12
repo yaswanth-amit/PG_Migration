@@ -17,6 +17,30 @@ NOT_IN_SOURCE = "not_in_source"      # the source database has no such table (an
 FINISHED = DONE + (NOT_IN_SOURCE, "failed", "blocked", "cancelled")
 
 
+def stop_path_for(progress_path : Path | str) -> Path:
+    """The file whose existence asks the run that writes this progress file to stop (see request_stop)."""
+    return Path(progress_path).with_suffix(".stop")
+
+
+def request_stop(progress_path : Path | str) -> bool:
+    """Ask the run behind this progress file to stop cleanly: it finishes the window (or table) it is in, then
+    stops. Works from any page, tab or PC that can reach the file. Returns False when the file cannot be written."""
+    try:
+        path = stop_path_for(progress_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(time.time()), encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def stop_was_requested(progress_path : Path | str | None) -> bool:
+    try:
+        return bool(progress_path) and stop_path_for(progress_path).exists()
+    except OSError:
+        return False
+
+
 class ProgressReporter:
     def __init__(self, path : Path | str , min_interval : float = 0.4):
         self.path = Path(path)
@@ -27,7 +51,15 @@ class ProgressReporter:
         self._index : dict[str, dict] = {}
 
     # ---- run
+    def stop_requested(self) -> bool:
+        """True once somebody asked this run to stop (the page's Stop button writes the stop file)."""
+        return stop_was_requested(self.path)
+
     def start_run(self , run_id : str , mode : str , names : list[str]) -> None:
+        try:                                            # a request left over from an earlier run must not stop this one
+            stop_path_for(self.path).unlink(missing_ok=True)
+        except OSError:
+            pass
         self.state.update(run_id=run_id, mode=mode, status="running", started_ts=time.time())
         self.state["tables"] = [self._blank(n) for n in names]
         self._index = {t["name"]: t for t in self.state["tables"]}

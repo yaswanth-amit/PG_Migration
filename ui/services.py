@@ -383,6 +383,39 @@ def pid_is_running(pid : int | None) -> bool | None:
         return None
 
 
+def request_stop(progress_path : Path | str | None) -> bool:
+    """Ask the run behind this progress file to stop after the window (or table) it is in. Any page can do this:
+    it only writes a small file next to the progress file, which the run looks at between windows."""
+    from pipeline.progress import request_stop as write_request
+    return bool(progress_path) and write_request(progress_path)
+
+
+def stop_requested(progress_path : Path | str | None) -> bool:
+    from pipeline.progress import stop_was_requested
+    return stop_was_requested(progress_path)
+
+
+def stop_run_now(snapshot : dict | None , process=None) -> tuple[bool, str]:
+    """Last resort: end the run process at once. The window being loaded is rolled back by the database, so
+    nothing half-loaded stays, but the work of that window is lost. Works for a run this page did not start
+    (the process id is in the progress file). Returns (stopped, message)."""
+    import signal
+    if process is not None and process.poll() is None:
+        process.terminate()
+    else:
+        pid = (snapshot or {}).get("pid")
+        if (snapshot or {}).get("status") not in ("running", "starting") or pid_is_running(pid) is not True:
+            return False, "The run is no longer running."
+        if pid == os.getpid():
+            return False, "Refused: that is this page's own process."
+        try:
+            os.kill(int(pid), signal.SIGTERM)                 # on Windows this ends the process
+        except OSError as e:
+            return False, f"Could not stop the process ({type(e).__name__})."
+    problem = mark_running_as_stopped()
+    return True, "Stopped. The open transaction was rolled back by the database." + (f" {problem}" if problem else "")
+
+
 def is_active(snapshot : dict | None , process_alive : bool | None = None , now : float | None = None) -> bool:
     """Is this run still going? A process handle is the truth when we have one, then the process id written in
     the progress file; only when neither can be used, how recently the file was updated."""

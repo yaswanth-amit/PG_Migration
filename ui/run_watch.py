@@ -29,6 +29,12 @@ def current_run():
     return snap, active, None
 
 
+def watched_path():
+    """The progress file this page is showing (its own run's, or the newest after a reload)."""
+    ss = st.session_state
+    return ss.get("progress_path") or services.latest_progress_path()
+
+
 def draw_run(snapshot, key, detail):
     """Draw the progress card with a smooth bar (it grows from where it was at the last refresh)."""
     summary = services.summarize_progress(snapshot)

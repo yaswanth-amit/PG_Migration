@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.1.1 (in progress, not released)
+
+**Stop button that always works**
+- The Live page's stop button no longer depends on the browser tab that pressed Start (it vanished after a reload, in another tab, for a
+  run started from the command line, and during the first seconds). It now shows for any run that is going and is `running`.
+- "Stop after the current window" writes a small `.stop` file next to the run's progress file. The run looks at it between windows and
+  between tables, finishes the window or table it is in, and stops: the run ends `cancelled`, the unfinished table is marked skipped
+  ("stopped by the operator after N of M windows"), final steps do not run, exit code 5. Pressing Start again continues from the
+  first unfinished window. A table loaded in one piece finishes first (it is one transaction).
+- "Stop immediately" (behind a confirmation tick) ends the run process by the process id in the progress file, also for a run this
+  page did not start. The database rolls back the open window. Use it only when the gentle stop does not take effect.
+- A stop request only works for a run that writes a progress file (the page always does; the command line needs `--progress-file`).
+
+**Safer target connections**
+- Every target connection now sets `application_name` (`tpm-migration`, `tpm-migration-tracker`, `tpm-migration-run-lock`, so a DBA can
+  tell the tool's sessions apart in `pg_stat_activity`) and three limits: `lock_timeout` 30 s, `statement_timeout` 2 h and
+  `idle_in_transaction_session_timeout` 30 min. Change them with `MIGRATION_LOCK_TIMEOUT_S`, `MIGRATION_STATEMENT_TIMEOUT_S` and
+  `MIGRATION_IDLE_TX_TIMEOUT_S` (seconds, 0 = off). A wrong value stops the run before it connects.
+- One run at a time: a run first takes a PostgreSQL advisory lock on the target database and refuses to start (exit code 4) when
+  another run holds it. The server releases the lock when the run's connection ends, also after a crash. Nothing else is blocked.
+  Do not put a transaction-pooling PgBouncer between the tool and PostgreSQL.
+
+- Table lock: every table load (a first load, and every window) first takes `SHARE ROW EXCLUSIVE` on the target table, before the
+  "target is empty" check or the window delete, and keeps it until its commit. Readers are not blocked; other writers wait. When the
+  lock cannot be had within `lock_timeout` the load stops with "<table> is in use by another session ... Nothing was changed" and the
+  run goes on with the next table. Stop any live service that writes to a migrated table while it runs. The table is also not vacuumed
+  or altered during its own load (a short wait for autovacuum).
+
+**Change: a windowed table can be run again without clearing it**
+- Before, a windowed table (autodata, the shift tables, the FOCAS logs) refused to start from the first window when its target already
+  held rows, so a full reload (Resume off) or a retry after a stale history needed a TRUNCATE. Now, when an earlier real run of this tool
+  completed windows of the table, its rows are taken as its own: every window deletes its own dates and loads them again (a window is one
+  transaction, so a failed window leaves the old rows, and a repeat gives the same result).
+- Still refused, with a message that names the rows: rows that no window of a full reload would delete (dated before the first window, from
+  the end of the last one on, or without a date when the table has no window for that), and rows in a table that no earlier run of this tool
+  completed a window of (a live service, a test, a manual load): they would be deleted or stay mixed in without a trace.
+- A resumed run (finished windows skipped) is unchanged. A rehearsal is unchanged.
+
+**Migrate page: schema dropdown**
+- The Developer's table list has a Schema dropdown (All schemas, or one schema with its table count). It only filters the list: it never
+  ticks or unticks a table, tables that were ticked stay ticked while hidden, and "Select all" / "Clear" act on the shown tables.
+
 ## 1.1.0 (2026-12-10)
 
 **New: batch size in `.env`**
