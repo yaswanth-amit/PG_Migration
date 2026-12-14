@@ -8,9 +8,11 @@
   result     the 100% check and the support package (drawn by live)
   mapping    developer only
   history    developer only
+  help       how to use the tool; everybody
 """
 
 PAGE_MIGRATE = "🚀 Migrate"
 PAGE_LIVE = "📡 Live progress"
 PAGE_MAPPING = "🗺️ Mapping"
 PAGE_HISTORY = "🕘 History"
+PAGE_HELP = "❓ Help"

@@ -1,6 +1,11 @@
 # Changelog
 
-## 1.1.1 (in progress, not released)
+## 1.1.1 (2026-12-14)
+
+**Help page**
+- A "❓ Help" page for every role: the steps, what to check before Start, how to stop (gently or at once), how to read the result, what
+  to do when something goes wrong, and where the logs and reports are. A Developer also gets the table and window options, the
+  settings and the command line.
 
 **Runs smoothly on any customer server**
 - Pre-flight checks (`pipeline/preflight.py`, `python main.py preflight`, and a "Check this PC and the databases" panel on the

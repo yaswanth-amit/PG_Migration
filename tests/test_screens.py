@@ -779,3 +779,29 @@ def test_the_preflight_panel_shows_why_the_checks_could_not_start(monkeypatch):
     at = main_app(monkeypatch, ROLE_DEV)
     button(at, "Run the checks").click().run()
     assert any("Cannot run the checks (OSError)." in e.value for e in at.error)
+
+
+# ---------------------------------------------------------------- the Help page
+def test_the_help_page_is_there_for_both_roles_and_the_developer_gets_more_sections(monkeypatch):
+    from ui.pages import PAGE_HELP, help as help_page
+    field_titles = [t for t, _ in help_page.sections(False)]
+    dev_titles = [t for t, _ in help_page.sections(True)]
+    assert dev_titles[:len(field_titles)] == field_titles and len(dev_titles) == len(field_titles) + 3
+    assert not any(t.startswith("Developer") for t in field_titles) and all(t.startswith("Developer") for t in dev_titles[len(field_titles):])
+    for role in (ROLE_FIELD, ROLE_DEV):
+        at = open_page(main_app(monkeypatch, role), PAGE_HELP)
+        assert not at.exception
+        assert [e.label for e in at.expander][:len(field_titles)] == field_titles
+        text = " ".join(m.value for m in at.markdown)
+        assert "Stop after the current window" in text and "support package" in text and "exact name of the target database" in text
+
+
+def test_the_help_text_matches_the_tool():
+    from ui.pages import help as help_page
+    import main
+    text = " ".join(body for _, body in help_page.sections(True))
+    example = open(".env.example", encoding="utf-8").read()                       # every setting the help names is documented there
+    for name in ("MIGRATION_BATCH_SIZE", "MIGRATION_PROFILE", "MIGRATION_RETRY_ATTEMPTS", "MIGRATION_MAX_HELD_BACK_PERCENT",
+                 "MIGRATION_COUNT_WORKERS", "MIGRATION_SOURCE_QUERY_TIMEOUT_S", "MIGRATION_LOCK_TIMEOUT_S"):
+        assert name in text and name in example
+    assert f"6 pre-flight failed" in text and main.EXIT_PREFLIGHT_FAILED == 6 and main.EXIT_STOPPED == 5
