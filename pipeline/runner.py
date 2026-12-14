@@ -5,6 +5,7 @@ Rehearsal (the default) proves the database accepts every row and then rolls eve
 chain of selected tables runs in ONE transaction, so a child table sees the parent rows loaded just before it.
 A real run commits table by table (and window by window for autodata).
 """
+import bisect
 import traceback
 import dataclasses
 from dataclasses import dataclass, field
@@ -18,6 +19,8 @@ from pipeline import extract as ex
 from pipeline import load as ld
 from pipeline import maxtime as mt
 from pipeline.down_aggregate import DownAggregate
+from pipeline import error_rate
+from pipeline import retry
 from pipeline import tracking
 from pipeline.final_steps import StepOutcome, run_final_steps
 from pipeline.log_setup import get_logger, log_context, setup_logging
@@ -63,6 +66,8 @@ class RunOptions:
     report_dir : Path = ld.REPORT_DIR
     note : str | None = None
     progress : object | None = None         # a progress.ProgressReporter; None = no live progress file
+    retry_policy : retry.RetryPolicy = field(default_factory=retry.policy_from_env)       # repeat a window after a transient error
+    max_held_back_percent : float | None = field(default_factory=error_rate.limit_from_env)   # stop a table above this share
 
 
 @dataclass
@@ -346,8 +351,11 @@ def run_migration(ms : MappingSet , options : RunOptions , src_conn , tgt_conn ,
 
                     if "batching" in m.raw:
                         _run_window_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real)
-                    else:
-                        _run_plain_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real)
+                    else:                              # one transaction for the table: safe to repeat after a transient error
+                        retry.call(lambda: _run_plain_table(m, ctx, outcome, options, src_conn, tgt_conn, tracker, run_id, log, real),
+                                   options.retry_policy, f"table {name}", log,
+                                   before_retry=lambda error: _release_after_failure(src_conn, tgt_conn, real),
+                                   should_stop=lambda: _check_stop(options))
 
                     cache.forget(name)
                     outcome.status = tracking.status_for(outcome.rows_excepted)
@@ -501,6 +509,46 @@ def _plan_windows(m , options , src_conn , tgt_conn):
     return windows, how, start, end, column
 
 
+def _release_after_failure(src_conn , tgt_conn , real : bool) -> None:
+    """Before a window is tried again: end whatever the failed try left open. The source is only read, so a rollback is
+    harmless. The target is rolled back in a real run (the window is one transaction of its own); a rehearsal is ONE
+    transaction for the whole chain and its failed step was a savepoint that is already undone, so it is left alone."""
+    for conn, wanted in ((src_conn, True), (tgt_conn, real)):
+        if wanted:
+            try:
+                conn.rollback()
+            except Exception:                                  # noqa: BLE001 - a dead connection fails the next try, with its own error
+                pass
+
+
+def _span_hits(spans , start , end) -> bool:
+    """Does any (earliest, latest) span of a day touch the half-open window [start, end)? The spans are one per day, so they
+    are sorted and do not overlap: the last span that starts before the window ends is the only one that can reach into it."""
+    k = bisect.bisect_left([s[0] for s in spans], end)
+    return k > 0 and spans[k - 1][1] >= start
+
+
+def _windows_with_rows(m , column , windows , src_conn , tgt_conn , log):
+    """The windows worth visiting. A window with no rows in the source and none in the target has nothing to read, delete or
+    load, and each visit costs a count, a table lock, a delete, a load and a commit. A table whose dates run from 2018 to a
+    stray row in 2070 would otherwise visit hundreds of empty months.
+    Kept: every window with source rows; every window with TARGET rows (its delete must clear them, so a reload still replaces
+    what the source no longer has); the window of rows without a time. If anything cannot be read, nothing is left out."""
+    timed = [w for w in windows if w[0] is not None]
+    if len(timed) < 2:
+        return windows
+    try:
+        source = ex.occupied_spans(src_conn, m, column)
+        target = ld.occupied_spans(tgt_conn, m)            # [] for an empty target (a first load)
+    except Exception:                                      # noqa: BLE001 - an optimisation: never a reason to fail
+        return windows
+    kept = [w for w in windows
+            if w[0] is None or _span_hits(source, w[0], w[1]) or (target and _span_hits(target, w[0], w[1]))]
+    if len(kept) < len(windows):
+        log.info("%d of %d windows hold no rows in the source or the target: left out", len(windows) - len(kept), len(windows))
+    return kept
+
+
 def _trusted_done_windows(m , tracker , tgt_conn , log=None) -> set:
     """Windows an earlier real run completed AND whose rows are still in the target. History alone is not
     trusted: if the target was emptied since, those windows must be loaded again."""
@@ -601,7 +649,10 @@ def _check_fresh_window_start(m , options , src_conn , tgt_conn , tracker , log)
 
 def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracker , run_id , log , real):
     progress = options.progress if options.progress is not None else NULL_PROGRESS
-    windows, how, start, end, column = _plan_windows(m, options, src_conn, tgt_conn)
+    windows, how, start, end, column = _plan_windows(m, dataclasses.replace(options, max_windows=None), src_conn, tgt_conn)
+    windows = _windows_with_rows(m, column, windows, src_conn, tgt_conn, log)
+    if options.max_windows:                        # the first N windows that hold rows
+        windows = windows[:options.max_windows]
     outcome.windows_total = len(windows)
     progress.table_windows(m.name, len(windows))
     tracker.plan_windows(run_id, m.name, windows)
@@ -653,9 +704,10 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
             rows_source = ex.count_source_rows(src_conn, m, where, params)
             expected_total += rows_source
             tracker.start_window(run_id, m.name, number, rows_source)
-            counters = {"read": 0}
-            exception_frames : list[pl.DataFrame] = []
-            try:
+            def attempt():
+                """One try at this window: read it, load it, check it. Repeatable: a failure rolls the window back."""
+                counters = {"read": 0}
+                exception_frames : list[pl.DataFrame] = []
                 # is_icd is computed here in the DataFrame: the same rule as in SQL, but the SQL version takes
                 # minutes per window on a large table. A cycle that started in an EARLIER batch and runs into this
                 # one is fetched as context (never loaded again) so the down rows of this batch can be flagged.
@@ -694,6 +746,15 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
                     raise ValueError(f"window {number}: read {counters['read']} rows but the source counts {rows_expected}.")
                 _check_nothing_vanished(m, counters["read"], summary.rows_loaded,
                                         summary.rows_with_exceptions, f"window {number}", counters.get("merged", 0), counters.get("split", 0))
+                return summary, counters, exception_frames
+
+            try:
+                summary, counters, exception_frames = retry.call(
+                    attempt, options.retry_policy, f"window {window_label}", log,
+                    before_retry=lambda error: _release_after_failure(src_conn, tgt_conn, real),
+                    should_stop=lambda: _check_stop(options))
+            except RunStopped:                     # the operator stopped it while it waited: not a failure of the window
+                raise
             except Exception as e:                 # noqa: BLE001 - record which window failed, then stop the table
                 tracker.fail_window(run_id, m.name, number, safe_error(e))
                 log.error("window %s failed: %s", window_label, safe_error(e))
@@ -715,6 +776,8 @@ def _run_window_table(m , ctx , outcome , options , src_conn , tgt_conn , tracke
             log.info("window %s: read=%d loaded=%d deleted_first=%d exceptions=%d",
                      window_label, counters["read"], summary.rows_loaded, summary.rows_deleted,
                      summary.rows_with_exceptions)
+            # after the window is recorded: a table that holds back far too much stops here, the finished windows stay
+            error_rate.check(m.name, outcome.rows_read, outcome.rows_excepted, options.max_held_back_percent)
 
     # The windows together must cover exactly the rows of the planned range.
     if not done and not options.max_windows:

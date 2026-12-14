@@ -8,6 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 import yaml
 
+from pipeline import odbc_driver
+
 BASE_DIR = Path(__file__).resolve().parent.parent      # the project folder
 CONFIG_PATH = BASE_DIR/"config"/"connections.yaml"
 ENV_PATH =  BASE_DIR / ".env"
@@ -138,7 +140,7 @@ def source_connection():
     settings = load_settings()['source']
 
     conn_str = (
-        f"DRIVER={{{settings['driver']}}};"
+        f"DRIVER={{{odbc_driver.use_driver(settings['driver'])}}};"
         f"SERVER={settings['server']};"
         f"DATABASE={settings['database']};"
         f"TrustServerCertificate={settings['trust_server_certificate']};"
@@ -153,6 +155,9 @@ def source_connection():
 
     conn = pyodbc.connect(conn_str, timeout=CONNECT_TIMEOUT_SECONDS)
     try:
+        query_timeout = _seconds_from_env("MIGRATION_SOURCE_QUERY_TIMEOUT_S", 0)     # 0 = no limit (the default)
+        if query_timeout:
+            conn.timeout = query_timeout                         # a source query that runs longer fails (and is repeated)
         yield conn
     finally:
         conn.close()

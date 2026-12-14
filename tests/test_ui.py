@@ -210,7 +210,7 @@ def test_the_developer_grid_shows_the_live_source_and_target_rows_before_any_run
     names = list(context.get_mappings().load_order)
     counts = {n: {"source": 1_234_567 if n == "autodata" else 7, "target": 0, "missing": n == "shift_rework_details"}
               for n in names}
-    monkeypatch.setattr(services, "fetch_row_counts", lambda ms, ns, side="both": (
+    monkeypatch.setattr(services, "fetch_row_counts", lambda ms, ns, side="both", **kw: (
         {n: {"source": counts[n]["source"], "target": counts[n]["target"], "missing": counts[n]["missing"]} for n in ns}, None))
     context.source_counts.clear()
     context.target_counts.clear()
@@ -365,3 +365,105 @@ if __name__ == "__main__":
             print(f"  FAIL  {name}: {type(e).__name__}: {e}")
     print(f"\n{len(tests) - failed} passed, {failed} failed")
     raise SystemExit(1 if failed else 0)
+
+# ---------------------------------------------------------------- source counts: parallel, without shared locks
+class _CountConn:
+    opened = []
+
+    def __init__(self):
+        self.statements, self.autocommit, self.timeout = [], False, None
+        self.busy = 0
+        self.max_busy = 0
+        _CountConn.opened.append(self)
+
+    def cursor(self):
+        conn = self
+
+        class Cursor:
+            def execute(self, text, *a):
+                conn.statements.append(text)
+                return self
+
+            def close(self):
+                pass
+        return Cursor()
+
+    def close(self):
+        pass
+
+
+def _fake_source(monkeypatch, fail=(), missing=()):
+    import contextlib
+    import threading
+    import time
+    from pipeline import connections, extract as ex, schema_adapt
+    _CountConn.opened = []
+
+    @contextlib.contextmanager
+    def source_connection():
+        yield _CountConn()
+
+    def count_rows(conn, m, *a):
+        conn.busy += 1
+        conn.max_busy = max(conn.max_busy, conn.busy)
+        time.sleep(0.01)
+        conn.busy -= 1
+        if m.name in fail:
+            raise RuntimeError("timeout")
+        return len(m.name)
+
+    monkeypatch.setattr(connections, "source_connection", source_connection)
+    monkeypatch.setattr(ex, "count_source_rows", count_rows)
+    monkeypatch.setattr(schema_adapt, "source_table_exists", lambda conn, m: False if m.name in missing else True)
+
+
+def test_the_source_is_counted_by_several_connections_without_shared_locks_and_reports_each_table(monkeypatch):
+    from ui import context
+    ms = context.get_mappings()
+    names = list(ms.load_order)[:12]
+    _fake_source(monkeypatch)
+    seen = []
+    result = services._count_source_tables(ms, names, lambda done, total, name: seen.append((done, total, name)), workers=3)
+    assert set(result) == set(names) and all(result[n] == (False, len(n)) for n in names)
+    assert len(_CountConn.opened) == 3                                                   # one connection per worker, no more
+    assert all(c.autocommit and c.timeout == services.COUNT_TIMEOUT_SECONDS for c in _CountConn.opened)
+    assert all(c.statements[0] == "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED" for c in _CountConn.opened)
+    assert all(c.max_busy == 1 for c in _CountConn.opened)                                # a connection is never used by two threads
+    assert [s[0] for s in seen] == list(range(1, 13)) and all(s[1] == 12 for s in seen) and {s[2] for s in seen} == set(names)
+
+
+def test_a_table_that_cannot_be_counted_is_unknown_and_a_missing_one_is_zero_and_the_rest_go_on(monkeypatch):
+    from ui import context
+    ms = context.get_mappings()
+    names = list(ms.load_order)[:6]
+    _fake_source(monkeypatch, fail={names[1]}, missing={names[2]})
+    result = services._count_source_tables(ms, names, workers=2)
+    assert result[names[1]] == (False, None)                       # unknown: the page does not skip the table on it
+    assert result[names[2]] == (True, 0)
+    assert all(result[n][1] == len(n) for n in (names[0], names[3], names[4], names[5]))
+
+
+def test_the_number_of_counting_connections_comes_from_the_environment_and_a_bad_value_falls_back(monkeypatch):
+    for value, expected in (("1", 1), ("6", 6), ("99", services.COUNT_WORKERS_MAX), ("0", 1), ("x", services.COUNT_WORKERS_DEFAULT)):
+        monkeypatch.setenv("MIGRATION_COUNT_WORKERS", value)
+        assert services.count_workers() == expected
+    monkeypatch.delenv("MIGRATION_COUNT_WORKERS")
+    assert services.count_workers() == services.COUNT_WORKERS_DEFAULT == 1          # one by one unless asked
+
+def test_the_counting_progress_line_is_shown_while_counting_and_gone_afterwards(monkeypatch):
+    from ui import context
+    names = list(context.get_mappings().load_order)
+    shown = []
+
+    def fake(ms, ns, side="both", on_progress=None):
+        if on_progress:
+            for i, n in enumerate(ns, start=1):
+                on_progress(i, len(ns), n)
+                shown.append(i)
+        return {n: {"source": 5, "target": 0, "missing": False} for n in ns}, None
+    monkeypatch.setattr(services, "fetch_row_counts", fake)
+    context.source_counts.clear()
+    context.target_counts.clear()
+    at = app()
+    assert not at.exception and shown[-1] == len(names)                      # the callback ran for every table
+    assert not any("Checking the source tables" in str(e.value) for e in at.get("progress")) if hasattr(at, "get") else True

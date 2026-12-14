@@ -35,10 +35,20 @@ def source_range(signature):
 # databases. The source (large, and it does not change while we migrate) is cached for a few minutes; the target is
 # recounted every few seconds, because somebody may have cleared it or a run may have loaded it. "Check again"
 # counts both sides again. The history only tells a finished table from a half-finished one.
-@st.cache_data(ttl=300, show_spinner="Checking the source tables ...")
+@st.cache_data(ttl=300, show_spinner=False)
 def source_counts(signature, token):
-    """signature / token only make the cache follow the connection and the button."""
-    return services.fetch_row_counts(get_mappings(), list(get_mappings().load_order), "source")
+    """signature / token only make the cache follow the connection and the button. A progress line shows
+    which table has been counted; it is removed when the count is done (also when this answer comes from the cache)."""
+    slot = st.empty()
+    slot.progress(0.0, text="Checking the source tables ...")
+
+    def show(done, total, name):
+        slot.progress(done / total, text=f"Checking the source tables: {done} of {total} counted (last: {name})")
+
+    try:
+        return services.fetch_row_counts(get_mappings(), list(get_mappings().load_order), "source", on_progress=show)
+    finally:
+        slot.empty()
 
 
 @st.cache_data(ttl=5, show_spinner=False)

@@ -293,6 +293,24 @@ def source_time_range(conn , m : TableMapping , column : str) -> tuple[datetime 
         cursor.close()
 
 
+def occupied_spans(conn , m : TableMapping , column : str) -> list[tuple[datetime, datetime]]:
+    """(earliest, latest) value of the window column for each calendar day that has rows in the source, oldest first.
+    One query for the whole table. It lets a run leave out the windows that hold no rows (for example the hundreds of empty
+    months between real data and one row dated far in the future) instead of visiting each of them. The spans of different
+    days never overlap. Rows without a time are not part of it (they have their own window)."""
+    col = quote_ident(column)
+    where = f"{col} IS NOT NULL"
+    fixed = _with_source_filter(m, None)
+    if fixed:
+        where = f"{fixed} AND {where}"
+    cursor = conn.cursor()
+    try:
+        cursor.execute(f"SELECT MIN({col}), MAX({col}) FROM {_from_sql(m)} WHERE {where} GROUP BY CAST({col} AS date)")
+        return sorted((low, high) for low, high in cursor.fetchall())
+    finally:
+        cursor.close()
+
+
 def window_condition(column : str , start : datetime | None , end : datetime | None) -> tuple[str, tuple]:
     """(SQL condition, parameters) for one window. Half-open: column >= start AND column < end.
     (None, None) selects the rows where the column is NULL."""

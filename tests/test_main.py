@@ -136,3 +136,76 @@ if __name__ == "__main__":
             print(f"  FAIL  {name}: {type(e).__name__}: {e}")
     print(f"\n{len(tests) - failed} passed, {failed} failed")
     raise SystemExit(1 if failed else 0)
+
+
+# ---------------------------------------------------------------- the pre-flight gate of `run`
+def _patched_run(report, run_called):
+    """Everything `run` opens is replaced: dummy connections, no run lock, a ready-made pre-flight report."""
+    from pipeline import preflight, run_lock, runner, tracking
+
+    @contextlib.contextmanager
+    def conn(*a, **k):
+        yield mock.MagicMock()
+
+    @contextlib.contextmanager
+    def no_lock():
+        yield
+
+    def fake_run(*a, **k):
+        run_called.append(True)
+        return runner.RunResult(run_id="R", mode=a[1].mode, status="completed")
+    stack = contextlib.ExitStack()
+    for target, value in ((connections, {"load_settings": lambda: {"source": {"database": "S", "driver": "d"}, "target": {"database": "tpm_target"}},
+                                         "source_connection": conn, "target_connection": conn}),
+                          (run_lock, {"run_lock": no_lock}), (preflight, {"run_preflight": lambda *a, **k: report}),
+                          (main, {"run_migration": fake_run}), (tracking, {"Tracker": lambda c: mock.MagicMock()})):
+        for name, replacement in value.items():
+            stack.enter_context(mock.patch.object(target, name, replacement))
+    return stack
+
+
+def _report(level):
+    from pipeline import preflight
+    r = preflight.Report()
+    r.add(preflight.Check("Target tables", level, "3 do not exist"))
+    return r
+
+
+def test_a_real_run_is_refused_when_a_preflight_check_fails():
+    called = []
+    with _patched_run(_report("fail"), called):
+        code, text = run_cli(["run", "--tables", "customer_information", "--mode", "real", "--confirm-target", "tpm_target"])
+    assert code == main.EXIT_PREFLIGHT_FAILED and not called
+    assert "[ FAIL ] Target tables: 3 do not exist" in text and "python main.py preflight" in text
+
+
+def test_a_warning_does_not_stop_a_real_run_but_is_printed():
+    called = []
+    with _patched_run(_report("warn"), called):
+        code, text = run_cli(["run", "--tables", "customer_information", "--mode", "real", "--confirm-target", "tpm_target"])
+    assert code == EXIT_OK and called and "[ WARN ] Target tables" in text
+
+
+def test_a_rehearsal_prints_the_failure_but_still_runs():
+    called = []
+    with _patched_run(_report("fail"), called):
+        code, text = run_cli(["run", "--tables", "customer_information"])
+    assert called and "[ FAIL ]" in text
+
+
+def test_skip_preflight_runs_without_the_checks():
+    called = []
+    with _patched_run(_report("fail"), called):
+        code, text = run_cli(["run", "--tables", "customer_information", "--mode", "real", "--confirm-target", "tpm_target",
+                              "--skip-preflight"])
+    assert code == EXIT_OK and called and "[ FAIL ]" not in text
+
+
+def test_the_preflight_command_prints_every_check_and_the_exit_code_follows_the_result():
+    from pipeline import preflight
+    for level, code_expected in (("ok", EXIT_OK), ("fail", main.EXIT_PREFLIGHT_FAILED)):
+        with mock.patch.object(preflight, "run_preflight_standalone", lambda ms, names, mode: _report(level)):
+            code, text = run_cli(["preflight", "--tables", "customer_information"])
+        assert code == code_expected and "Target tables" in text and ("Ready" in text or "must be fixed" in text)
+    code, text = run_cli(["preflight", "--tables", "no_such_table"])
+    assert code == EXIT_BAD_REQUEST and "no_such_table" in text

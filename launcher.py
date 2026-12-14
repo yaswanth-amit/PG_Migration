@@ -94,11 +94,9 @@ def pathcheck(folder : Path = ROOT) -> int:
 def best_driver(names : list[str]) -> str | None:
     """The newest 'ODBC Driver N for SQL Server'; the old Windows driver called 'SQL Server' only if nothing else is there.
     (Same order as ui/conn_form.py driver_rank.)"""
-    def rank(name : str) -> tuple[bool, int]:
-        digits = "".join(ch if ch.isdigit() else " " for ch in name).split()
-        return (name.startswith("ODBC Driver"), int(digits[0]) if digits else 0)
-    found = [n for n in names if "SQL Server" in n]
-    return max(found, key=rank) if found else None
+    from pipeline import odbc_driver
+    found = odbc_driver.sql_server_drivers(names)
+    return found[0] if found else None
 
 
 def odbc() -> int:

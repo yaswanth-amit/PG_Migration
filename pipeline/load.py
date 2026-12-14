@@ -246,6 +246,17 @@ def window_has_rows(conn , m : TableMapping , start : datetime | None , end : da
         return bool(cur.fetchone()[0])
 
 
+def occupied_spans(conn , m : TableMapping) -> list[tuple[datetime, datetime]]:
+    """(earliest, latest) window time of each calendar day that has rows in the target, oldest first (one query). A window
+    with no source rows but rows here still has to be visited, because its delete clears them."""
+    col = sql.Identifier(window_target_column(m))
+    tbl = sql.Identifier(target_schema_name(m), m.tgt_table)
+    query = sql.SQL("SELECT min({c}), max({c}) FROM {t} WHERE {c} IS NOT NULL GROUP BY {c}::date").format(t=tbl, c=col)
+    with conn.cursor() as cur:
+        cur.execute(query)
+        return sorted((low, high) for low, high in cur.fetchall())
+
+
 def window_target_column(m : TableMapping) -> str:
     """The TARGET column that holds the window time, found from the mapping (sttime -> st_time)."""
     source_column = ((m.raw.get("batching") or {}).get("column") or "").lower()

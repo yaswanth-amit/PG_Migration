@@ -120,49 +120,113 @@ def range_has_data(start : date , end : date , low : date | None , high : date |
     return start <= high and end >= low
 
 
-def fetch_row_counts(ms , names : list[str] , side : str = "both") -> tuple[dict[str, dict] | None, str | None]:
+COUNT_WORKERS_DEFAULT, COUNT_WORKERS_MAX = 1, 8      # one by one unless asked: an old PC or a small server should not be loaded
+COUNT_TIMEOUT_SECONDS = 120          # one table that takes longer is shown as "not counted", the others go on
+
+
+def count_workers() -> int:
+    """How many source connections count tables at the same time (MIGRATION_COUNT_WORKERS, 1 = one by one)."""
+    try:
+        return max(1, min(int(os.environ.get("MIGRATION_COUNT_WORKERS", COUNT_WORKERS_DEFAULT)), COUNT_WORKERS_MAX))
+    except ValueError:
+        return COUNT_WORKERS_DEFAULT
+
+
+def _count_source_tables(ms , names : list[str] , on_progress=None , workers : int | None = None) -> dict[str, tuple[bool, int | None]]:
+    """{table: (missing, rows or None)} counted in the source by a few connections at once.
+
+    The counts only draw the page (what is empty, what is left, the percentage), so they are read WITHOUT shared locks
+    (READ UNCOMMITTED): they never wait for a writer and never block one. A run counts again, exactly, for its own checks.
+    A pyodbc connection is not shared between threads: every worker takes its own from a pool. on_progress(done, total, name)
+    is called from the calling thread each time a table has been counted."""
+    import queue
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from contextlib import ExitStack
+
+    from pipeline import extract as ex
+    from pipeline.connections import source_connection
+    from pipeline.schema_adapt import source_table_exists
+
+    workers = max(1, min(workers or count_workers(), len(names) or 1))
+    pool : queue.Queue = queue.Queue()
+    results : dict[str, tuple[bool, int | None]] = {}
+    with ExitStack() as stack:
+        for _ in range(workers):
+            conn = stack.enter_context(source_connection())
+            conn.autocommit = True
+            conn.timeout = COUNT_TIMEOUT_SECONDS
+            conn.cursor().execute("SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED").close()
+            pool.put(conn)
+
+        def count(name : str):
+            conn = pool.get()
+            try:
+                m = ms.tables[name]
+                missing = source_table_exists(conn, m) is False
+                try:
+                    return name, missing, 0 if missing else ex.count_source_rows(conn, m)
+                except Exception:               # noqa: BLE001 - unknown source count: the table is not skipped on it
+                    return name, missing, None
+            finally:
+                pool.put(conn)
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(count, name) for name in names]
+            for done, future in enumerate(as_completed(futures), start=1):
+                name, missing, rows = future.result()
+                results[name] = (missing, rows)
+                if on_progress:
+                    on_progress(done, len(names), name)
+    return results
+
+
+def fetch_row_counts(ms , names : list[str] , side : str = "both" , on_progress=None) -> tuple[dict[str, dict] | None, str | None]:
     """The rows each table holds RIGHT NOW in the source and in the target, counted in the data tables themselves
     (read-only), never taken from the migration history: after the target was cleared the history still says
     'completed'. Returns ({table: {"source": n or None, "target": n}}, None), or (None, message) when it cannot
     be read (callers then fall back to the history). A missing target table counts as 0 rows.
     side='source' or 'target' counts one database only (the other value is then None / 0): the page counts the
-    target often, because somebody may have cleared it, and the large source only now and then."""
+    target often, because somebody may have cleared it, and the large source only now and then.
+    The source is counted by several connections at once without shared locks (see _count_source_tables);
+    on_progress(done, total, table) reports each finished source table."""
     if is_offline():
         return None, "offline mode: the database is not used"
     try:
-        from contextlib import ExitStack
-
         from psycopg import errors, sql
-        from pipeline import extract as ex
-        from pipeline.connections import source_connection, target_connection
+
+        from pipeline.connections import target_connection
         from pipeline.load import target_schema_name
-        from pipeline.schema_adapt import source_table_exists
-        counts : dict[str, dict] = {}
-        with ExitStack() as stack:
-            src = stack.enter_context(source_connection()) if side in ("both", "source") else None
-            tgt = stack.enter_context(target_connection()) if side in ("both", "target") else None
-            for name in names:
-                m = ms.tables[name]
-                missing, source, target = False, None, 0
-                if src is not None:
-                    missing = source_table_exists(src, m) is False
-                    try:
-                        source = 0 if missing else ex.count_source_rows(src, m)
-                    except Exception:           # noqa: BLE001 - unknown source count: the table is not skipped on it
-                        source = None
-                if tgt is not None:
+        source_side = _count_source_tables(ms, names, on_progress) if side in ("both", "source") else {}
+        target_side : dict[str, int] = {}
+        if side in ("both", "target"):
+            with target_connection() as tgt:
+                for name in names:
+                    m = ms.tables[name]
                     query = sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(target_schema_name(m), m.tgt_table))
                     try:
                         with tgt.transaction():     # a savepoint: a missing table must not end the session
-                            target = int(tgt.execute(query).fetchone()[0])
+                            target_side[name] = int(tgt.execute(query).fetchone()[0])
                     except errors.UndefinedTable:
-                        target = 0
-                counts[name] = {"source": source, "target": target, "missing": missing}
-            if tgt is not None:
+                        target_side[name] = 0
                 tgt.rollback()
+        counts : dict[str, dict] = {}
+        for name in names:
+            missing, source = source_side.get(name, (False, None))
+            counts[name] = {"source": source, "target": target_side.get(name, 0), "missing": missing}
         return counts, None
     except Exception as e:                      # noqa: BLE001 - the page must keep working without the databases
         return None, f"Cannot check the tables in both databases ({type(e).__name__})."
+
+
+def run_preflight(ms , names : list[str] , mode : str = "real"):
+    """The pre-flight report for the page: (Report, None), or (None, message) when the checks could not even start."""
+    if is_offline():
+        return None, "offline mode: the databases are not used"
+    try:
+        from pipeline import preflight
+        return preflight.run_preflight_standalone(ms, names, mode), None
+    except Exception as e:                      # noqa: BLE001 - the page must keep working
+        return None, f"Cannot run the checks ({type(e).__name__})."
 
 
 SKIP, MIGRATE, CONTINUE, ATTENTION = "skip", "migrate", "continue", "needs a developer"

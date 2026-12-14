@@ -104,6 +104,8 @@ class Harness:
         self.icd_cycle_calls, self.logical_calls = [], []
         self.maxtime_frames = []
         self.down_loads = []
+        self.source_spans = [(JAN1, JAN31)]  # (earliest, latest) per day that has rows in the source; None = cannot be read
+        self.target_spans = []
         self.target_has_window = True       # does the target still hold rows of a window the history calls completed?
         self.tgt = FakeTgt()
         self.cache = mock.MagicMock()
@@ -184,6 +186,11 @@ class Harness:
         self.range_checks.append((table, column, low, high, null_window))
         return self.outside
 
+    def occupied_source(self, conn, m, column):
+        if self.source_spans is None:
+            raise RuntimeError("cannot read")
+        return self.source_spans
+
     # ---- run
     def run(self, tables, mode="rehearsal", tracker=None, **option_kwargs):
         tracker = tracker if tracker is not None else RecordingTracker()
@@ -204,6 +211,8 @@ class Harness:
             stack.enter_context(mock.patch.object(ld, "table_has_rows", self.table_has_rows))
             stack.enter_context(mock.patch.object(ld, "rows_outside_range", self.rows_outside_range))
             stack.enter_context(mock.patch.object(ld, "window_has_rows", self.window_has_rows))
+            stack.enter_context(mock.patch.object(ex, "occupied_spans", self.occupied_source))
+            stack.enter_context(mock.patch.object(ld, "occupied_spans", lambda conn, m: self.target_spans))
             stack.enter_context(mock.patch.object(da.DownAggregate, "load", self.down_load))
             stack.enter_context(mock.patch.object(mt.MaxTimeTracker, "seed_from_target", lambda *a, **k: 0))
             stack.enter_context(mock.patch.object(mt.MaxTimeTracker, "write", lambda tr, conn: self.maxtime_write(tr, conn)))
@@ -602,3 +611,167 @@ def test_a_run_without_a_progress_file_cannot_be_stopped_and_is_unaffected():
     h = Harness()
     r = h.run(["autodata"], mode="real", tracker=autodata_tracker())
     assert r.status != "cancelled" and len(h.windows_loaded) == 3
+
+# ---------------------------------------------------------------- windows without rows are left out
+D = datetime
+
+
+def test_windows_with_no_rows_in_the_source_or_the_target_are_left_out_and_the_rest_renumbered():
+    h = Harness()
+    h.source_spans = [(D(2026, 1, 20, 8), D(2026, 1, 20, 9))]          # rows only in the second window
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker())
+    assert [(w[0], w[1]) for w in h.windows_loaded] == [(1, JAN16), (2, None)]     # window 2 of 2 is the NULL window
+    assert r.outcomes[0].windows_total == 2 and r.outcomes[0].windows_done == 2
+    assert h.tracker.of("plan_windows")[0][3] == [(JAN16, datetime(2026, 1, 31)), (None, None)]
+
+
+def test_a_day_that_straddles_two_windows_keeps_both():
+    h = Harness()
+    h.source_spans = [(D(2026, 1, 15, 23), D(2026, 1, 16, 1))]
+    h.run(["autodata"], mode="real", tracker=autodata_tracker())
+    assert [w[0] for w in h.windows_loaded] == [1, 2, 3]
+
+
+def test_an_empty_source_window_that_still_has_target_rows_is_kept_so_its_delete_clears_them():
+    h = Harness()
+    h.source_spans = [(D(2026, 1, 20, 8), D(2026, 1, 20, 9))]
+    h.target_rows = True                                                  # the target holds rows of window 1 from an earlier load
+    h.target_spans = [(D(2026, 1, 5), D(2026, 1, 5, 12))]
+    h.target_has_window = False
+    h.run(["autodata"], mode="real", tracker=autodata_tracker(windows={(JAN1, JAN16)}))
+    assert [w[0] for w in h.windows_loaded] == [1, 2, 3]                  # window 1 is empty in the source but not in the target
+
+
+def test_when_the_spans_cannot_be_read_every_window_is_visited():
+    h = Harness()
+    h.source_spans = None
+    h.run(["autodata"], mode="real", tracker=autodata_tracker())
+    assert [w[0] for w in h.windows_loaded] == [1, 2, 3]
+
+
+def test_max_windows_counts_windows_that_hold_rows():
+    h = Harness()
+    h.source_spans = [(D(2026, 1, 20, 8), D(2026, 1, 20, 9))]
+    h.run(["autodata"], mode="real", tracker=autodata_tracker(), max_windows=1)
+    assert [(w[0], w[1]) for w in h.windows_loaded] == [(1, JAN16)]          # the first window WITH rows (the empty one is gone)
+
+
+def test_span_hits_is_half_open_on_the_window_and_inclusive_on_the_latest_time():
+    spans = [(D(2026, 1, 1, 5), D(2026, 1, 1, 6)), (D(2026, 1, 10, 0), D(2026, 1, 10, 0))]
+    assert runner._span_hits(spans, D(2026, 1, 1), D(2026, 1, 2))
+    assert not runner._span_hits(spans, D(2026, 1, 2), D(2026, 1, 10))          # window ends exactly where the row starts
+    assert runner._span_hits(spans, D(2026, 1, 10), D(2026, 1, 11))
+    assert not runner._span_hits(spans, D(2026, 1, 10, 0, 0, 1), D(2026, 2, 1))
+    assert not runner._span_hits([], D(2026, 1, 1), D(2026, 2, 1))
+
+# ---------------------------------------------------------------- repeating after a transient error, and the held-back limit
+def _transient(number=802):
+    import pyodbc
+    return pyodbc.Error("42000", f"[42000] [ODBC Driver 17 for SQL Server][SQL Server]insufficient memory ({number}) (SQLExecDirectW)")
+
+
+def _flaky_windows(h, failures, error):
+    original = h.load_window
+    state = {"failed": 0}
+
+    def load_window(conn, m, ctx, results, window_no, start, end, **kwargs):
+        if window_no == 2 and state["failed"] < failures:
+            state["failed"] += 1
+            raise error
+        return original(conn, m, ctx, results, window_no, start, end, **kwargs)
+    h.load_window = load_window
+    return state
+
+
+def _no_wait(monkeypatch):
+    from pipeline import retry
+    monkeypatch.setattr(retry, "_sleep", lambda seconds: None)
+    return retry.RetryPolicy(attempts=3, wait_s=0)
+
+
+def test_a_window_that_hits_a_transient_error_is_tried_again_and_the_run_goes_on(monkeypatch):
+    policy = _no_wait(monkeypatch)
+    h = Harness()
+    state = _flaky_windows(h, 2, _transient())
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(), retry_policy=policy)
+    assert state["failed"] == 2 and r.status != "failed" and r.outcomes[0].windows_done == 3
+    assert [w[0] for w in h.windows_loaded] == [1, 2, 3]
+    assert not h.tracker.of("fail_window") and not h.tracker.of("fail_table")      # a repeat that works leaves no failure behind
+    assert h.tgt.events.count("rollback") >= 2                                     # the connection was cleaned before each repeat
+
+
+def test_a_window_that_keeps_failing_fails_the_table_after_the_last_try_and_is_recorded_once(monkeypatch):
+    policy = _no_wait(monkeypatch)
+    h = Harness()
+    state = _flaky_windows(h, 99, _transient(1205))
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(), retry_policy=policy)
+    assert state["failed"] == 3 and r.outcomes[0].status == "failed"
+    assert len(h.tracker.of("fail_window")) == 1 and [w[0] for w in h.windows_loaded] == [1]
+
+
+def test_an_error_that_is_not_transient_is_not_repeated(monkeypatch):
+    policy = _no_wait(monkeypatch)
+    h = Harness()
+    state = _flaky_windows(h, 99, RuntimeError("bad mapping"))
+    h.run(["autodata"], mode="real", tracker=autodata_tracker(), retry_policy=policy)
+    assert state["failed"] == 1
+
+
+def test_a_rehearsal_repeat_does_not_roll_back_the_whole_rehearsal(monkeypatch):
+    policy = _no_wait(monkeypatch)
+    h = Harness()
+    _flaky_windows(h, 1, _transient())
+    h.run(["autodata"], tracker=autodata_tracker(), retry_policy=policy)
+    assert h.tgt.events.count("rollback") == 1                                     # only the rehearsal's own final rollback
+
+
+def test_a_table_loaded_in_one_piece_is_also_tried_again(monkeypatch):
+    policy = _no_wait(monkeypatch)
+    h = Harness()
+    original, state = h.load_table, {"failed": 0}
+
+    def load_table(conn, m, ctx, results, **kwargs):
+        if state["failed"] < 1:
+            state["failed"] += 1
+            raise _transient()
+        return original(conn, m, ctx, results, **kwargs)
+    h.load_table = load_table
+    r = h.run(["customer_information"], mode="real", retry_policy=policy)
+    assert state["failed"] == 1 and r.outcomes[0].status in ("completed", "completed_with_exceptions")
+
+
+def test_a_stop_request_while_waiting_to_repeat_stops_the_run_without_marking_the_window_failed(monkeypatch, tmp_path):
+    from pipeline import retry
+    from pipeline.progress import ProgressReporter, request_stop
+    progress = ProgressReporter(tmp_path / "progress_x.json")
+    monkeypatch.setattr(retry, "_sleep", lambda seconds: None)
+    h = Harness()
+    original = h.load_window
+
+    def load_window(conn, m, ctx, results, window_no, start, end, **kwargs):
+        if window_no == 2:
+            request_stop(progress.path)                                              # asked while this window is failing
+            raise _transient()
+        return original(conn, m, ctx, results, window_no, start, end, **kwargs)
+    h.load_window = load_window
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(), progress=progress,
+              retry_policy=retry.RetryPolicy(attempts=3, wait_s=5))
+    assert r.status == "cancelled" and not h.tracker.of("fail_window")
+
+
+def test_a_table_that_holds_back_more_than_the_limit_stops_after_that_window_and_keeps_the_finished_ones(monkeypatch):
+    from pipeline import error_rate
+    monkeypatch.setattr(error_rate, "MIN_ROWS", 1)
+    h = Harness()
+    original = h.load_window
+
+    def load_window(conn, m, ctx, results, window_no, start, end, **kwargs):
+        summary = original(conn, m, ctx, results, window_no, start, end, **kwargs)
+        if window_no == 1:
+            summary.rows_loaded, summary.rows_with_exceptions = 1, 1                    # half of the window held back
+        return summary
+    h.load_window = load_window
+    r = h.run(["autodata"], mode="real", tracker=autodata_tracker(), max_held_back_percent=25)
+    assert r.outcomes[0].status == "failed" and "held back" in r.outcomes[0].error
+    assert [w[0] for w in h.windows_loaded] == [1]                                      # window 2 and 3 never started
+    assert h.tracker.of("fail_table")

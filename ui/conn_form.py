@@ -13,7 +13,7 @@ from pathlib import Path
 
 import yaml
 
-from pipeline import connections
+from pipeline import connections, error_hints, odbc_driver
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 LAST_FILE = BASE_DIR / "config" / "last_connection.json"
@@ -30,19 +30,13 @@ DEFAULT_DRIVER = "ODBC Driver 17 for SQL Server"
 
 # ----------------------------------------------------------------------------- form values
 def driver_rank(name : str) -> tuple[bool, int]:
-    """Sort key, best first with reverse=True: 'ODBC Driver 18 for SQL Server' before 17, and the old Windows driver
-    called just 'SQL Server' last (it has no modern TLS and ignores TrustServerCertificate)."""
-    digits = "".join(ch if ch.isdigit() else " " for ch in name).split()
-    return (name.startswith("ODBC Driver"), int(digits[0]) if digits else 0)
+    """Sort key, best first with reverse=True (see pipeline/odbc_driver.py)."""
+    return odbc_driver.driver_rank(name)
 
 
 def sql_drivers() -> list[str]:
     """SQL Server ODBC drivers installed on this PC, best first. Empty if none or pyodbc is unusable."""
-    try:
-        import pyodbc
-        return sorted((d for d in pyodbc.drivers() if "SQL Server" in d), key=driver_rank, reverse=True)
-    except Exception:                                   # noqa: BLE001 - the form falls back to a typed name
-        return []
+    return odbc_driver.sql_server_drivers()
 
 
 def _from_yaml(path : Path = connections.CONFIG_PATH) -> dict:
@@ -137,19 +131,7 @@ def scrub(text : str, values : dict) -> str:
 
 def friendly_error(exc : Exception, values : dict) -> str:
     """One readable message: the error without any password, plus a hint when the cause is common."""
-    text = scrub(f"{type(exc).__name__}: {exc}", values)
-    low = text.lower()
-    hint = ""
-    if "login failed" in low or "password authentication failed" in low:
-        hint = "Check the user name and password."
-    elif any(w in low for w in ("timeout", "could not connect", "network-related", "connection refused", "08001",
-                                "could not translate host", "name or service not known")):
-        hint = "Check the server name / host and the port, and that this PC can reach the server."
-    elif "data source name not found" in low or "im002" in low:
-        hint = "The SQL Server ODBC driver was not found. Ask IT to install ODBC Driver 17 or 18."
-    elif "does not exist" in low or "cannot open database" in low:
-        hint = "Check the database name."
-    return f"{text} {hint}".strip()
+    return error_hints.explain(exc, [values.get("src_password"), values.get("tgt_password")])
 
 
 # ----------------------------------------------------------------------------- test

@@ -2,6 +2,43 @@
 
 ## 1.1.1 (in progress, not released)
 
+**Runs smoothly on any customer server**
+- Pre-flight checks (`pipeline/preflight.py`, `python main.py preflight`, and a "Check this PC and the databases" panel on the
+  Migrate page). Read-only: Python version, SQL Server ODBC driver, free memory and the chunk size that follows, disk space for
+  logs; on the source its version, which mapped tables exist and the right to read; on the target its version, extensions, superuser
+  login, the migration schema, every target schema and table, and the rights on them. A real run does the same checks first and
+  refuses to start (exit code 6) when one fails; warnings are printed. `--skip-preflight` exists for support only.
+- Retry with backoff (`pipeline/retry.py`). A window (or a table loaded in one piece) that fails with a deadlock (SQL Server 1205 /
+  PostgreSQL), a lock timeout, SQL Server memory errors (701, 802, 8645, 8651), a source query timeout or a busy target table is
+  tried again after 5, 10, 20 ... seconds (`MIGRATION_RETRY_ATTEMPTS` = 3 tries, `MIGRATION_RETRY_WAIT_S` = 5). Each try is a full
+  rollback first, so nothing is loaded twice. Not repeated: data or mapping errors, permission errors and lost connections (the
+  run stops and continues from its first unfinished window when started again). The Stop button also ends the waiting.
+- Chunk size follows the machine (`pipeline/tuning.py`): below 4 GB of free memory the default chunk is 25,000, 10,000 or 5,000
+  rows instead of 50,000. `MIGRATION_PROFILE=low|standard|auto`; `MIGRATION_BATCH_SIZE` and `--batch-size` always win.
+- ODBC driver choice (`pipeline/odbc_driver.py`): a configured driver that is not installed is replaced by the best installed one
+  (18, then 17 ...), with a log note; none installed gives a message saying what to install.
+- Plain-language connection errors (`pipeline/error_hints.py`): login, host name, port, TLS certificate, pg_hba, memory, deadlock,
+  rights, full disk, too many connections. Used by the Connect screen, the pre-flight report and the command line.
+- Held-back limit (`MIGRATION_MAX_HELD_BACK_PERCENT`, off by default): a windowed table stops after the window that takes it above
+  the limit; the finished windows stay.
+- `MIGRATION_SOURCE_QUERY_TIMEOUT_S` limits one source query (0 = no limit). The target limits were already configurable.
+
+**Faster "Checking the source tables"**
+- The page counts the source tables reading without shared locks (READ UNCOMMITTED): the counts never wait for a writer and never block one.
+  They only draw the page, so a count that is off by a row while the source is written to does no harm; a run counts again, exactly.
+- One connection by default (gentle on an old PC or a small server). `MIGRATION_COUNT_WORKERS` (2 to 8) counts several tables at once
+  on a machine with spare CPU and memory.
+- A table that takes longer than 120 s, or cannot be counted, shows as unknown and is not skipped; the other tables go on.
+- A progress line shows "N of 49 counted (last: <table>)" while it counts, and is gone afterwards.
+
+**Empty windows are skipped**
+- A windowed table no longer visits windows that hold no rows. Before a table starts, one query per side lists the days that have
+  rows (source, and target); a window with none in either is left out (alarm_history had 555 windows because of one row dated 2070,
+  almost all empty). Each visit cost a count, a table lock, a delete, a load and a commit.
+- Kept: every window with source rows, every window that still has TARGET rows (its delete must clear them), and the window for rows
+  without a time. If the lists cannot be read, nothing is left out. Windows are renumbered, so the page shows "window 3/12", and
+  `--max-windows N` now means the first N windows that hold rows. Not changed: the check that the windows cover the whole table.
+
 **Stop button that always works**
 - The Live page's stop button no longer depends on the browser tab that pressed Start (it vanished after a reload, in another tab, for a
   run started from the command line, and during the first seconds). It now shows for any run that is going and is `running`.

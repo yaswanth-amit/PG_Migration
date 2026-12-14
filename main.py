@@ -17,11 +17,12 @@ from datetime import datetime, time
 
 from pipeline.connections import _load_dotenv
 from pipeline.final_steps import load_final_steps
+from pipeline import preflight, tuning
 from pipeline.mapping_config import MappingSet, load_mappings
 from pipeline.planner import plan_run, validate_selection, dependents
 from pipeline.runner import RunOptions, SelectionError, run_migration
 
-EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_NO_TRACKING_SCHEMA, EXIT_ALREADY_RUNNING, EXIT_STOPPED = 0, 1, 2, 3, 4, 5
+EXIT_OK, EXIT_FAILED, EXIT_BAD_REQUEST, EXIT_NO_TRACKING_SCHEMA, EXIT_ALREADY_RUNNING, EXIT_STOPPED, EXIT_PREFLIGHT_FAILED = 0, 1, 2, 3, 4, 5, 6
 REHEARSAL_DEFAULT_WINDOWS = 2
 DEFAULT_BATCH_SIZE, MIN_BATCH_SIZE, MAX_BATCH_SIZE = 50_000, 1_000, 1_000_000
 
@@ -34,11 +35,13 @@ def parse_tables(text : str | None) -> list[str] | None:
 
 
 def batch_size_from_env() -> int:
-    """MIGRATION_BATCH_SIZE from the environment or .env; a missing value means the default, a bad one is refused."""
+    """MIGRATION_BATCH_SIZE from the environment or .env; a bad value is refused. A missing value means the size that suits this
+    PC's free memory (pipeline/tuning.py), 50,000 on a normal machine."""
     _load_dotenv()                                        # fills os.environ from .env without overriding it
     text = (os.environ.get("MIGRATION_BATCH_SIZE") or "").strip()
     if not text:
-        return DEFAULT_BATCH_SIZE
+        tuned = tuning.recommend(tuning.profile_from_env()).batch_size          # no value given: follow this PC's free memory
+        return max(MIN_BATCH_SIZE, min(tuned, MAX_BATCH_SIZE))
     try:
         size = int(text.replace("_", "").replace(",", ""))
     except ValueError:
@@ -68,6 +71,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("check-masters", help="list the master ids the aggregate tables use that the masters lack "
                                          "(read-only; writes reports/missing_masters.csv)")
 
+    pre = sub.add_parser("preflight", help="check this PC and both databases before a run (read-only)")
+    pre.add_argument("--tables", default="all", help="'all' or a comma-separated list of table names")
+    pre.add_argument("--mode", choices=("rehearsal", "real"), default="real", help="the kind of run to check for")
+
     run = sub.add_parser("run", help="migrate the selected tables")
     run.add_argument("--tables", default="all", help="'all' or a comma-separated list of table names")
     run.add_argument("--mode", choices=("rehearsal", "real"), default="rehearsal",
@@ -82,9 +89,12 @@ def build_parser() -> argparse.ArgumentParser:
                      help="autodata: only the first N windows (0 = all; rehearsal default 2)")
     run.add_argument("--no-resume", action="store_true", help="real run: do not skip windows completed earlier")
     run.add_argument("--batch-size", type=int, default=None,
-                     help=f"rows read and loaded per chunk; default MIGRATION_BATCH_SIZE from .env, else {DEFAULT_BATCH_SIZE:,}")
+                     help=f"rows read and loaded per chunk; default MIGRATION_BATCH_SIZE from .env, else chosen from the free memory "
+                          f"(normally {DEFAULT_BATCH_SIZE:,})")
     run.add_argument("--progress-file", default=None,
                      help="write live progress (names, counts, stages) to this JSON file; the web page reads it")
+    run.add_argument("--skip-preflight", action="store_true",
+                     help="support only: do not run the pre-flight checks before the run (a real run refuses to start when one fails)")
     run.add_argument("--no-tracking", action="store_true",
                      help="rehearsal only: do not write to the migration schema")
     return parser
@@ -175,6 +185,14 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
             return EXIT_ALREADY_RUNNING
         src = stack.enter_context(source_connection())
         tgt = stack.enter_context(target_connection())
+        if not args.skip_preflight:
+            names = [n for n in ms.load_order if n in selected]
+            report = preflight.run_preflight(ms, names, args.mode, src, tgt, configured_driver=settings["source"].get("driver"))
+            for line in report.lines(only_problems=True):
+                print(line)
+            if args.mode == "real" and not report.ok:
+                print(f"ERROR: {report.summary()} Run  python main.py preflight  to see every check.")
+                return EXIT_PREFLIGHT_FAILED
         tracking_conn = stack.enter_context(target_connection(application_name="tpm-migration-tracker"))
         if args.no_tracking:
             tracker = NullTracker()
@@ -200,6 +218,21 @@ def cmd_run(ms : MappingSet , args : argparse.Namespace) -> int:
     if result.status == "cancelled":                  # stopped on request: not a failure, but not finished either
         return EXIT_STOPPED
     return EXIT_OK if result.status != "failed" else EXIT_FAILED
+
+
+def cmd_preflight(ms : MappingSet , tables : list[str] | None , mode : str) -> int:
+    """Read-only: can this PC and these databases run the migration? Prints every check."""
+    selected = set(tables) if tables else set(ms.tables)
+    unknown = sorted(selected - set(ms.tables))
+    if unknown:
+        print("ERROR: not mapped tables:", ", ".join(unknown))
+        return EXIT_BAD_REQUEST
+    report = preflight.run_preflight_standalone(ms, [n for n in ms.load_order if n in selected], mode)
+    for line in report.lines():
+        print(line)
+    print()
+    print(report.summary())
+    return EXIT_OK if report.ok else EXIT_PREFLIGHT_FAILED
 
 
 def cmd_check_masters() -> int:
@@ -249,6 +282,8 @@ def main(argv : list[str] | None = None) -> int:
         return cmd_list(ms)
     if args.command == "check-masters":
         return cmd_check_masters()
+    if args.command == "preflight":
+        return cmd_preflight(ms, parse_tables(args.tables), args.mode)
     if args.command == "plan":
         migrated = {n.strip() for n in args.migrated.split(",") if n.strip()}
         return cmd_plan(ms, parse_tables(args.tables), migrated)

@@ -593,7 +593,7 @@ def counts_for(present=(), source=10, empty_source=()):
 
 def with_counts(monkeypatch, counts, status):
     monkeypatch.setattr(services, "fetch_status", lambda: (status, None))
-    monkeypatch.setattr(services, "fetch_row_counts", lambda ms, names, side="both": (counts, None))
+    monkeypatch.setattr(services, "fetch_row_counts", lambda ms, names, side="both", **kw: (counts, None))
 
 
 def test_the_plan_is_decided_from_the_rows_in_both_databases():
@@ -673,7 +673,7 @@ def test_a_partly_loaded_large_table_continues_from_its_history(monkeypatch, tmp
 
 def test_when_the_tables_cannot_be_counted_the_history_is_used_as_before(monkeypatch):
     monkeypatch.setattr(services, "fetch_status", lambda: (earlier_status(done=NAMES), None))
-    monkeypatch.setattr(services, "fetch_row_counts", lambda ms, names, side="both": (None, "Cannot check the tables (X)."))
+    monkeypatch.setattr(services, "fetch_row_counts", lambda ms, names, side="both", **kw: (None, "Cannot check the tables (X)."))
     at = main_app(monkeypatch)
     assert any("Everything is already migrated. There is nothing to run." in s.value for s in at.success)
     assert any("Using the migration history instead" in c.value for c in at.caption)
@@ -755,3 +755,27 @@ def test_stop_immediately_ends_a_run_this_page_did_not_start_by_its_process_id(m
     monkeypatch.setattr(services, "pid_is_running", lambda pid: True)
     own = dict(snap, pid=os.getpid())
     assert services.stop_run_now(own, None)[0] is False and killed == []                 # never this page's own process
+
+
+def test_the_page_runs_the_preflight_checks_on_request_and_shows_each_finding(monkeypatch):
+    from pipeline import preflight as pf
+    report = pf.Report()
+    report.add(pf.Check("Memory of this PC", pf.WARN, "600 MB free"), pf.Check("Target tables", pf.FAIL, "2 do not exist"),
+               pf.Check("Python", pf.OK, "3.13"))
+    seen = []
+    monkeypatch.setattr(services, "run_preflight", lambda ms, names, mode="real": seen.append(list(names)) or (report, None))
+    at = main_app(monkeypatch, ROLE_DEV)
+    assert not any("Memory of this PC" in m.value for m in at.markdown)                 # nothing runs until it is asked for
+    button(at, "Run the checks").click().run()
+    texts = [m.value for m in at.markdown]
+    assert any("⚠️ **Memory of this PC:** 600 MB free" in t for t in texts)
+    assert any("❌ **Target tables:** 2 do not exist" in t for t in texts) and any("✅ **Python:**" in t for t in texts)
+    assert any("must be fixed" in e.value for e in at.error)                            # the verdict
+    assert seen and len(seen[0]) > 1
+
+
+def test_the_preflight_panel_shows_why_the_checks_could_not_start(monkeypatch):
+    monkeypatch.setattr(services, "run_preflight", lambda ms, names, mode="real": (None, "Cannot run the checks (OSError)."))
+    at = main_app(monkeypatch, ROLE_DEV)
+    button(at, "Run the checks").click().run()
+    assert any("Cannot run the checks (OSError)." in e.value for e in at.error)

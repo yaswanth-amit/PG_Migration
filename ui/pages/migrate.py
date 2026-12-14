@@ -191,6 +191,26 @@ def _plan_panel(ctx) -> None:
                                        for n in ctx.remaining]), hide_index=True)
 
 
+def _preflight_panel(ctx) -> None:
+    """Can this PC and these databases run the migration? The same read-only checks as `python main.py preflight`."""
+    ICON = {"ok": "✅", "warn": "⚠️", "fail": "❌"}
+    with st.expander("Check this PC and the databases before a run"):
+        st.caption("Read-only. Looks at this PC (memory, disk, ODBC driver), the source (version, tables, right to read) and the "
+                   "target (version, schemas, tables, rights). A real run does the same checks first and refuses to start "
+                   "when one fails.")
+        if st.button("Run the checks", key="run_preflight"):
+            chosen = [n for n in ctx.names if n in selected_tables(ctx)] or list(ctx.names)
+            with st.spinner("Checking ..."):
+                st.session_state["preflight"] = services.run_preflight(ctx.ms, chosen)
+        report, error = st.session_state.get("preflight", (None, None))
+        if error:
+            st.error(error)
+        elif report is not None:
+            (st.success if report.ok and not report.warnings else st.warning if report.ok else st.error)(report.summary())
+            for check in report.checks:
+                st.markdown(f"{ICON[check.level]} **{check.name}:** {check.message}")
+
+
 # ----------------------------------------------------------------------------- the Start card
 def _start_card(ctx, selected: set[str], errors: list[str]) -> None:
     ss = st.session_state
@@ -307,5 +327,6 @@ def render(ctx) -> None:
         if ctx.dev:
             errors = _dev_chooser(ctx)
         _plan_panel(ctx)
+        _preflight_panel(ctx)
     with right:
         _start_card(ctx, selected_tables(ctx), errors)
