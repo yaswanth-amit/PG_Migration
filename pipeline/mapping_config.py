@@ -17,6 +17,7 @@ RULES: dict[str, set[str]] = {
     "constant": {"value"},
     "trim": set(),
     "map": {"values"},
+    "regex_replace": {"pattern", "replace"},   # optional: case: lower | upper, applied after the replace
     "max": set(),
     "first_non_null": set(),
     "exists_in": {"table", "column"},
@@ -29,7 +30,7 @@ RULES: dict[str, set[str]] = {
 
 # Rules that read a source column, so 'src' must be given.
 RULES_NEEDING_SRC = {
-    "copy", "cast", "bool", "bool_from_text", "trim", "map",
+    "copy", "cast", "bool", "bool_from_text", "trim", "map", "regex_replace",
     "max", "first_non_null", "coalesce", "exists_in", "shift_time",
 }
 
@@ -157,6 +158,13 @@ def validate_mapping(m : TableMapping , known_tables : set[str]) -> list[str]:
 
         if col.rule == "lookup" and col.params.get("on_miss", "null") not in ("null", "drop"):
             errors.append(f"{where}: on_miss must be 'null' or 'drop', not '{col.params.get('on_miss')}'.")
+
+        if col.rule == "lookup" and "fallback_match" in col.params:
+            fb = col.params["fallback_match"]
+            if not isinstance(fb, dict) or not fb:
+                errors.append(f"{where}: fallback_match must be a non-empty mapping, for example {{employee_id: pct}}.")
+            if col.params.get("on_miss") == "drop":
+                errors.append(f"{where}: fallback_match cannot be combined with on_miss: drop.")
 
         if col.rule == "lookup" and col.params.get("drop_null_key") and col.params.get("on_miss") != "drop":
             errors.append(f"{where}: drop_null_key needs on_miss: drop.")

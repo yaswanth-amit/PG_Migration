@@ -2,6 +2,22 @@
 
 ## 1.1.1 (2026-12-14)
 
+**Text padding**
+- Spaces at the start and end of every text value are removed before the rules run (SQL Server pads char/nchar columns, and
+  stray spaces came from free text: supervisor_code ' ', alarm messages, rejection and down code names). Inner spaces, tabs and
+  line breaks stay. Lookups also ignore padding on the master side, so 'VARIOUS DEFECT ' now matches 'VARIOUS DEFECT'.
+
+**New table**
+- `production_core.autodata_rejections` is now migrated from `dbo.AutodataRejections` (mapping `production_core/autodata_rejections.yaml`):
+  ids resolved by interface id, rejection_code = the master's rejection_number, shift as its id, flag in lower case, default
+  operator `pct`. `AutodataRejectionsBeforeMachining` has no target and is not migrated.
+
+**Default operator**
+- A blank or unknown operator is now replaced by the default operator `pct` (looked up by employee_id in employee_information, so
+  its iot_id may differ per database) in shift_down_time_details, shift_production_down_details, shift_rejection_details,
+  shift_rework_details and autodata. New lookup option `fallback_match: {employee_id: pct}`; the miss is still counted in the
+  report. A run stops with a clear message if the `pct` row is not in the master.
+
 **Help page**
 - A "❓ Help" page for every role: the steps, what to check before Start, how to stop (gently or at once), how to read the result, what
   to do when something goes wrong, and where the logs and reports are. A Developer also gets the table and window options, the

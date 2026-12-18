@@ -18,7 +18,7 @@ from access.roles import ROLE_DEV, ROLE_FIELD
 from pipeline import connections
 from ui import conn_form as cf
 from ui import services
-from ui.pages import PAGE_HISTORY, PAGE_LIVE, PAGE_MAPPING, PAGE_MIGRATE
+from ui.pages import PAGE_HELP, PAGE_HISTORY, PAGE_LIVE, PAGE_MAPPING, PAGE_MIGRATE
 
 APP = str(Path(__file__).resolve().parents[1] / "ui_app.py")
 TYPED = {"cf_src_server": "SITE-PC\\SQLEXPRESS", "cf_src_database": "TPM", "cf_src_user": "reader",
@@ -212,9 +212,9 @@ def test_log_out_forgets_the_role_and_the_database_passwords(monkeypatch):
 
 
 # ---------------------------------------------------------------- screen 3: main, Field Engineer
-def test_the_field_main_screen_has_two_pages_and_no_developer_tools(monkeypatch):
+def test_the_field_main_screen_has_three_pages_and_no_developer_tools(monkeypatch):
     at = main_app(monkeypatch)
-    assert at.radio(key="main_page").options == [PAGE_MIGRATE, PAGE_LIVE]
+    assert at.radio(key="main_page").options == [PAGE_MIGRATE, PAGE_LIVE, PAGE_HELP]
     assert not [c for c in at.checkbox if c.key and c.key.startswith("sel_")]       # no table choice
     assert not [s for s in at.selectbox if s.key == "mapping_choice"]               # no mapping
     assert not any(b.label in ("Select all", "Masters only", "Add required tables") for b in at.button)
@@ -309,9 +309,9 @@ def test_the_live_page_before_any_run(monkeypatch):
 
 
 # ---------------------------------------------------------------- screen 3: main, Developer
-def test_the_developer_main_screen_has_four_pages_the_table_choice_and_window_options(monkeypatch):
+def test_the_developer_main_screen_has_five_pages_the_table_choice_and_window_options(monkeypatch):
     at = main_app(monkeypatch, ROLE_DEV)
-    assert at.radio(key="main_page").options == [PAGE_MIGRATE, PAGE_LIVE, PAGE_MAPPING, PAGE_HISTORY]
+    assert at.radio(key="main_page").options == [PAGE_MIGRATE, PAGE_LIVE, PAGE_MAPPING, PAGE_HISTORY, PAGE_HELP]
     assert len([c for c in at.checkbox if c.key and c.key.startswith("sel_")]) == len(load_mappings().tables)
     assert not any(r.key == "mode" for r in at.radio)                         # the rehearsal choice is off for now
     assert any(b.label == "Start migration" for b in at.button)

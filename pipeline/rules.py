@@ -80,6 +80,20 @@ def _rule_map(col : ColumnRule, ctx : TransformContext, schema : dict) -> pl.Exp
     return otherwise if chain is None else chain.otherwise(otherwise)
 
 
+def _rule_regex_replace(col : ColumnRule, ctx : TransformContext, schema : dict) -> pl.Expr:
+    """Replace every match of 'pattern' with 'replace' (groups are ${1}, ${2}), then optionally lower / upper case.
+    Example: pattern '([a-z])([A-Z])', replace '${1}_${2}', case lower: 'WeeklyOff' -> 'weekly_off'. A NULL stays NULL."""
+    expr = pl.col(col.src).cast(pl.String).str.replace_all(col.params["pattern"], col.params["replace"])
+    case = col.params.get("case")
+    if case == "lower":
+        return expr.str.to_lowercase()
+    if case == "upper":
+        return expr.str.to_uppercase()
+    if case is not None:
+        raise ValueError(f"Rule 'regex_replace': case must be 'lower' or 'upper', got '{case}'.")
+    return expr
+
+
 def _rule_load_time(col : ColumnRule, ctx : TransformContext, schema : dict) -> pl.Expr:
     return pl.lit(ctx.load_time)
 
@@ -119,6 +133,7 @@ RULE_BUILDERS = {
     "bool_from_text": _rule_bool_from_text,
     "constant": _rule_constant,
     "map": _rule_map,
+    "regex_replace": _rule_regex_replace,
     "load_time": _rule_load_time,
     "set_null": _rule_set_null,
     "exists_in": _rule_exists_in,

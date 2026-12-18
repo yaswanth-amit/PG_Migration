@@ -17,6 +17,14 @@ from pipeline.shifts import split_by_shift, _prefer_in_shift, _shift_seconds, _s
 
 # ----------------------------------------------------------------------------- lookups
 
+def trim_text(df : pl.DataFrame) -> pl.DataFrame:
+    """Removes the spaces at the start and end of every text column. SQL Server pads char / nchar columns and the live
+    screens leave stray spaces in free text; they are not part of the value, and they stop two equal codes from matching
+    ('VARIOUS DEFECT ' vs 'VARIOUS DEFECT'). Only the plain space is removed: tabs, line breaks and the text inside stay."""
+    text = [name for name, dtype in df.schema.items() if dtype == pl.String]
+    return df.with_columns([pl.col(name).str.strip_chars(" ") for name in text]) if text else df
+
+
 def _left_name(value : str) -> str:
     """'@machine_iot_id' = a target column already resolved earlier; anything else is a source column."""
     return T + value[1:] if value.startswith("@") else value
@@ -31,6 +39,8 @@ def _join_lookup(work : pl.DataFrame , left_cols : list[str] , frame : pl.DataFr
     key_exprs = []
     for i, left in enumerate(left_cols):
         expr = pl.col(left).cast(frame.schema[right_keys[i]], strict=False)
+        if frame.schema[right_keys[i]] == pl.String:
+            expr = expr.str.strip_chars(" ")           # a padded master value still matches (see trim_text)
         if lower:
             expr = expr.str.to_lowercase()
         key_exprs.append(expr.alias(f"__lk{i}"))
@@ -39,6 +49,8 @@ def _join_lookup(work : pl.DataFrame , left_cols : list[str] , frame : pl.DataFr
     right_exprs = []
     for i, key in enumerate(right_keys):
         expr = pl.col(key)
+        if frame.schema[key] == pl.String:
+            expr = expr.str.strip_chars(" ")
         if lower:
             expr = expr.str.to_lowercase()
         right_exprs.append(expr.alias(f"__rk{i}"))
@@ -56,6 +68,17 @@ def _join_lookup(work : pl.DataFrame , left_cols : list[str] , frame : pl.DataFr
 
     drop = [c for c in joined.columns if c.startswith("__lk") or c.startswith("__rk")]
     return joined.drop(drop), misses
+
+
+def _fallback_value(fallback : dict , table : str , ret : str , ctx : TransformContext , m : TableMapping , col : ColumnRule):
+    """The value of `ret` on the master row picked by fallback_match (constants). It must exist: a run that cannot find its
+    default row stops with a clear message instead of loading NULLs."""
+    frame = ctx.lookups.get(LookupUse(table=table, keys=tuple(fallback), ret=ret))
+    found = frame.filter(pl.all_horizontal([pl.col(k).cast(pl.String) == str(v) for k, v in fallback.items()]))
+    if found.height == 0 or found[ret][0] is None:
+        raise ValueError(f"Table '{m.name}', column '{col.dst}': the fallback row {fallback} was not found in '{table}'. "
+                         f"Load '{table}' with that row first.")
+    return found[ret][0]
 
 
 def _apply_lookup(work : pl.DataFrame , col : ColumnRule , ctx : TransformContext , m : TableMapping) -> pl.DataFrame:
@@ -99,6 +122,12 @@ def _apply_lookup(work : pl.DataFrame , col : ColumnRule , ctx : TransformContex
             pl.when(is_predefined).then(pl.col(out + "__pre")).otherwise(pl.col(out)).alias(out)
         ).drop(out + "__pre")
         misses = joined.filter(pl.col(pre_left[0]).is_not_null() & pl.col(out).is_null()).height
+
+    # fallback_match: {column: value} = a NULL result (no key, or no match) is replaced by the value this master row returns,
+    # for example the default operator {employee_id: pct}. The miss is still counted, so it stays visible in the report.
+    if params.get("fallback_match"):
+        value = _fallback_value(params["fallback_match"], table, ret, ctx, m, col)
+        joined = joined.with_columns(pl.col(out).fill_null(pl.lit(value, dtype=joined.schema[out])).alias(out))
 
     # report_miss: false = an unmatched value simply becomes NULL and is not counted or warned about.
     # A dropped row is reported through the exceptions, so it is not counted a second time here.
@@ -202,6 +231,7 @@ def _empty_exceptions() -> pl.DataFrame:
 
 
 def transform_batch(df : pl.DataFrame , m : TableMapping , ctx : TransformContext) -> TransformResult:
+    df = trim_text(df)                                # padding is removed first, so every rule, lookup and duplicate check sees the clean value
     split_cfg = (m.raw.get("target") or {}).get("split_by_shift")
     split_extra = 0
     if split_cfg:

@@ -118,7 +118,7 @@ def test_the_page_starts_without_errors_and_shows_every_table():
     at = app()
     assert not at.exception
     assert len([c for c in at.checkbox if c.key and c.key.startswith("sel_")]) == len(load_mappings().tables)
-    assert len(at.radio(key="main_page").options) == 4              # Migrate, Live progress, Mapping, History
+    assert len(at.radio(key="main_page").options) == 5              # Migrate, Live progress, Mapping, History, Help
 
 
 def test_select_all_and_clear():

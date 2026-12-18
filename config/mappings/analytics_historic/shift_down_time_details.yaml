@@ -57,7 +57,7 @@ columns:
   - {dst: machine_iot_id,    src: MachineID,   rule: lookup, table: machine_information,    match: {machine_id: MachineID},     return: iot_id}   # target NOT NULL
   - {dst: component_iot_id,  src: ComponentID, rule: lookup, table: component_information, match: {component_id: ComponentID}, return: iot_id}
   - {dst: operation_iot_id,  src: OperationNo, rule: lookup, table: component_operation_pricing, match: {machine_iot_id: "@machine_iot_id", component_iot_id: "@component_iot_id", operation_no: OperationNo}, return: iot_id}
-  - {dst: operator_iot_id,   src: OperatorID,  rule: lookup, table: employee_information,   match: {employee_id: OperatorID},   return: iot_id}
+  - {dst: operator_iot_id,   src: OperatorID,  rule: lookup, table: employee_information,   match: {employee_id: OperatorID},   return: iot_id, fallback_match: {employee_id: pct}}   # blank or unknown operator -> the default operator 'pct' (owner's rule)
   - {dst: plant_id,          src: PlantID,     rule: copy}
   - {dst: group_id,          src: GroupID,     rule: copy}
   - {dst: machine_id,        src: MachineID,   rule: copy}
@@ -112,7 +112,7 @@ open_questions:
   - "threshold: the live value is the master's threshold (for example 3600 for no_data, 443 or 600 for Inspection), the source holds the value stored at the time (0 for NO_DATA, 180 for Inspection). This mapping copies the SOURCE value."
   - "The live aggregation splits and recalculates some down rows (for example a row ending 14:47:53 in the source ends 14:47:32 in the target), and the live target has down rows the source does not have. This mapping copies the SOURCE rows."
   - "The live target already holds rows written by its own aggregation service. A window load deletes the target rows of its date range first, so a run against that target would delete live rows. Run it against an empty target only."
-  - "Rows whose machine cannot be found in the master tables are listed as exceptions (machine_iot_id is NOT NULL). An unmatched plant, group, component, operation, operator or down code becomes NULL (the live code stores 0 / the default operator instead)."
+  - "Rows whose machine cannot be found in the master tables are listed as exceptions (machine_iot_id is NOT NULL). An unmatched plant, group, component, operation or down code becomes NULL (the live code stores 0 instead). A blank or unknown operator is replaced by the default operator 'pct' (fallback_match; owner's rule)."
 
 checks:
   - "machine_iot_id is resolved for every row"          # NOT NULL in the target

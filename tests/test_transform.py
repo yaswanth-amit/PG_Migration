@@ -204,6 +204,13 @@ def test_map_status_active_inactive():
     assert r.rows["status"].to_list() == ["Active", "Inactive", "Inactive", "Inactive"]
 
 
+def test_regex_replace_pdt_down_type_to_snake_case():
+    df = pl.DataFrame({"dt": ["WeeklyOff", "DailyDown", "Holiday", "Shift", "weekly_off", None]})
+    m = table([rule("down_type", "dt", "regex_replace", pattern="([a-z])([A-Z])", replace="${1}_${2}", case="lower")])
+    r = run(df, m, ctx({"down_type": col("down_type", "text")}))
+    assert r.rows["down_type"].to_list() == ["weekly_off", "daily_down", "holiday", "shift", "weekly_off", None]
+
+
 def test_exists_in_reference_table():
     df = pl.DataFrame({"downid": ["NO_DATA", "other", None, "sci"]})
     ref = {"PredefinedDownCodeInfo": pl.DataFrame({"DownId": ["NO_DATA", "SCI"]})}
@@ -448,3 +455,64 @@ def test_shift_time_uses_the_source_value_else_the_shift_times_of_shift_details(
     got = df.select(start.alias("start"), end.alias("end"))
     assert got["start"].to_list() == [dt(2025, 3, 10, 6), dt(2025, 3, 10, 22), dt(2025, 1, 1, 7, 7), None]
     assert got["end"].to_list() == [dt(2025, 3, 10, 14), dt(2025, 3, 11, 6), dt(2025, 1, 1, 7, 7), None]
+
+
+def _operator_frames(with_default=True):
+    ids = ["E1", "pct"] if with_default else ["E1"]
+    return {LookupUse("employee_information", ("employee_id",), "iot_id"):
+            pl.DataFrame({"employee_id": ids, "iot_id": pl.Series([5, 80][:len(ids)], dtype=pl.Int32)})}
+
+
+def _operator_table():
+    return table([rule("operator_iot_id", "op", "lookup", table="employee_information", match={"employee_id": "op"},
+                       fallback_match={"employee_id": "pct"}, **{"return": "iot_id"})], name="shift_x")
+
+
+def test_fallback_match_fills_blank_and_unknown_operator_with_the_default_row():
+    df = pl.DataFrame({"op": ["E1", "NOBODY", None]})
+    c = ctx({"operator_iot_id": col("operator_iot_id", "integer")}, lookups=FakeLookups(_operator_frames()))
+    r = run(df, _operator_table(), c)
+    assert r.rows["operator_iot_id"].to_list() == [5, 80, 80]
+    assert c.lookup_misses["shift_x.operator_iot_id"] == 1          # the unknown operator is still reported
+
+
+def test_fallback_match_without_the_default_row_stops_with_a_clear_message():
+    df = pl.DataFrame({"op": ["E1"]})
+    c = ctx({"operator_iot_id": col("operator_iot_id", "integer")}, lookups=FakeLookups(_operator_frames(False)))
+    try:
+        run(df, _operator_table(), c)
+    except ValueError as e:
+        assert "fallback row" in str(e) and "pct" in str(e)
+    else:
+        raise AssertionError("a missing default row must raise")
+
+
+def test_fallback_match_is_validated():
+    from pipeline.mapping_config import validate_mapping
+    ok = _operator_table()
+    empty = table([rule("x", "a", "lookup", table="t", match={"k": "a"}, fallback_match={}, **{"return": "iot_id"})])
+    both = table([rule("x", "a", "lookup", table="t", match={"k": "a"}, fallback_match={"k": "v"}, on_miss="drop",
+                       **{"return": "iot_id"})])
+    for m in (ok, empty, both):
+        m.src_table = m.tgt_table = "x"
+    assert validate_mapping(ok, {"employee_information"}) == []
+    assert any("non-empty" in e for e in validate_mapping(empty, {"t"}))
+    assert any("cannot be combined" in e for e in validate_mapping(both, {"t"}))
+
+
+def test_text_padding_is_trimmed_everywhere_but_inside_the_value():
+    df = pl.DataFrame({"t": ["  VARIOUS DEFECT ", "a  b", " "], "n": [1, 2, 3]})
+    m = table([rule("t", "t", "copy"), rule("n", "n", "copy")])
+    r = run(df, m, ctx({"t": col("t", "text"), "n": col("n", "integer")}))
+    assert r.rows["t"].to_list() == ["VARIOUS DEFECT", "a  b", ""]       # inner spaces stay, a blank becomes empty
+    assert r.rows["n"].to_list() == [1, 2, 3]
+
+
+def test_a_padded_master_key_still_matches_a_trimmed_source_value():
+    df = pl.DataFrame({"code": ["VARIOUS DEFECT "]})
+    frames = {LookupUse("rejection_code_information", ("rejection_id",), "rejection_number"):
+              pl.DataFrame({"rejection_id": ["VARIOUS DEFECT   "], "rejection_number": pl.Series([55], dtype=pl.Int32)})}
+    m = table([rule("c", "code", "lookup", table="rejection_code_information", match={"rejection_id": "code"},
+                    **{"return": "rejection_number"})])
+    r = run(df, m, ctx({"c": col("c", "integer")}, lookups=FakeLookups(frames)))
+    assert r.rows["c"].to_list() == [55]

@@ -97,7 +97,7 @@ columns:
   - {dst: machine_iot_id,    src: MachineID,   rule: lookup, table: machine_information, match: {machine_id: MachineID}, return: iot_id}     # target NOT NULL
   - {dst: component_iot_id,  src: ComponentID, rule: lookup, table: component_information, match: {component_id: ComponentID}, return: iot_id}   # target NOT NULL
   - {dst: operation_iot_id,  src: OperationNo, rule: lookup, table: component_operation_pricing, match: {machine_iot_id: "@machine_iot_id", component_iot_id: "@component_iot_id", operation_no: OperationNo}, return: iot_id}   # target NOT NULL
-  - {dst: operator_iot_id,   src: OperatorID,  rule: lookup, table: employee_information, match: {employee_id: OperatorID}, return: iot_id}   # target NOT NULL
+  - {dst: operator_iot_id,   src: OperatorID,  rule: lookup, table: employee_information, match: {employee_id: OperatorID}, return: iot_id, fallback_match: {employee_id: pct}}   # target NOT NULL; blank or unknown operator -> default operator 'pct'
   - {dst: plant_id,          src: PlantID,     rule: copy}
   - {dst: group_id,          src: GroupID,     rule: copy}
   - {dst: machine_id,        src: MachineID,   rule: copy}
@@ -188,7 +188,7 @@ open_questions:
   - "The live aggregation recomputes planned downtime (PDT) and ICD handling in the new system, so some of its values differ from the source ones: on 2026-11-13 total_actual_cycle_time is lower by the planned downtime on two rows, and min/max machining and load/unload times differ on a few rows. This mapping copies the SOURCE values; the target will not match the live recomputation on those rows. Decide whether the source or the recomputed values are the correct ones."
   - "The live target already holds rows written by its own aggregation service. A window load deletes the target rows of its date range first, so a run against that target would delete live rows. Run it against an empty target only."
   - "kilowatt_hours, spindle_run_time and energy_consumption are NULL in the live target (the live procedure leaves them out). This mapping copies the source values."
-  - "Rows whose plant, group, machine, component, operation or operator cannot be found in the master tables are listed as exceptions (the iot id columns that are NOT NULL cannot be loaded)."
+  - "Rows whose plant, group, machine, component or operation cannot be found in the master tables are listed as exceptions (the iot id columns that are NOT NULL cannot be loaded). A blank or unknown operator is replaced by the default operator 'pct' (fallback_match; owner's rule)."
 
 checks:
   - "machine_iot_id, component_iot_id, operation_iot_id and operator_iot_id are resolved for every row"   # NOT NULL in the target

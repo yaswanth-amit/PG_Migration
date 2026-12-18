@@ -34,7 +34,7 @@ columns:
   - {dst: shift_name,     src: ShiftName, rule: copy}      # nvarchar(100) -> text (FIRST / SECOND / THIRD in the source)
   - {dst: shift_start_ts, src: ShiftStart, rule: copy}     # datetime -> timestamp without time zone
   - {dst: shift_end_ts,   src: ShiftEnd,   rule: copy}     # datetime -> timestamp without time zone
-  - {dst: down_type,      src: DownType,   rule: copy}     # nvarchar(20) -> text
+  - {dst: down_type,      src: DownType,   rule: regex_replace, pattern: "([a-z])([A-Z])", replace: "${1}_${2}", case: lower}   # nvarchar(20) -> text; WeeklyOff -> weekly_off, DailyDown -> daily_down, Holiday -> holiday, Shift -> shift (the PostgreSQL functions, e.g. web_data.util_save_planned_down_times, use the snake_case values)
   - {dst: down_reason,    src: DownReason, rule: copy}     # nvarchar(100) -> text
   - {dst: pdt_status,     src: PDTstatus,  rule: bool_from_text, true_values: ["1", "true", "True", "Y", "y"], false_values: ["0", "false", "False", "N", "n"], null_as: ddl_default}   # nvarchar(2) -> boolean; NULL / unknown follows the DDL default (true)
   - {dst: day_name,       src: DayName,    rule: copy}     # nvarchar(100) -> text
