@@ -547,7 +547,7 @@ def test_autodata_maxtime_is_written_once_at_the_end_with_the_latest_row_of_each
 def test_the_down_rows_of_each_window_are_read_for_the_production_summary():
     h = Harness()
     h.run(["shift_production_down_details"],
-          tracker=RecordingTracker(completed={"plant_information", "plant_groups", "machine_information", "component_information",
+          tracker=RecordingTracker(completed={"plant_information", "plant_machine_groups", "machine_information", "component_information",
                                               COP, "employee_information", "shift_details"}),
           max_windows=2)
     assert len(h.down_loads) == len(h.windows_loaded) >= 1

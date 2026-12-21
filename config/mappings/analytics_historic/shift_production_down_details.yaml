@@ -36,7 +36,7 @@ target:
             machine_owner, is_critical_machine, machine_hour_rate]   # master-derived: copies must agree, else 'merge_conflict' (first row loaded, the rest listed)
     # every other column (energy, incentive_time, updated_by/at, shift times): the newest non-NULL value
 
-depends_on: [plant_information, plant_groups, machine_information, component_information, component_operation_pricing, employee_information, shift_details]
+depends_on: [plant_information, plant_machine_groups, machine_information, component_information, component_operation_pricing, employee_information, shift_details]
 
 # The DOWN columns are computed in the pipeline (pipeline/down_aggregate.py), per window, from the SOURCE table of the down
 # rows: no second target table and no SQL file are needed. Per production key the rows of ShiftDownTimeDetails are summed;
@@ -93,8 +93,10 @@ columns:
 
   # --- who / what: iot ids first, then the text ids kept beside them (the target holds both) ---
   - {dst: plant_iot_id,      src: PlantID,     rule: lookup, table: plant_information,   match: {plant_id: PlantID},     return: iot_id}
-  - {dst: group_iot_id,      src: GroupID,     rule: lookup, table: plant_groups,        match: {group_id: GroupID},     return: iot_id}
   - {dst: machine_iot_id,    src: MachineID,   rule: lookup, table: machine_information, match: {machine_id: MachineID}, return: iot_id}     # target NOT NULL
+  # group_iot_id is plant_machine_groups.iot_id (the machine's own group row), found through the machine exactly as
+  # etl.load_agg_prod_summary_from_autodata does. NOT plant_groups.iot_id: that is a different id space. A machine with no group row -> NULL.
+  - {dst: group_iot_id,      src: MachineID,   rule: lookup, table: plant_machine_groups,  match: {machine_iot_id: "@machine_iot_id"}, on_miss: "null", return: iot_id}
   - {dst: component_iot_id,  src: ComponentID, rule: lookup, table: component_information, match: {component_id: ComponentID}, return: iot_id}   # target NOT NULL
   - {dst: operation_iot_id,  src: OperationNo, rule: lookup, table: component_operation_pricing, match: {machine_iot_id: "@machine_iot_id", component_iot_id: "@component_iot_id", operation_no: OperationNo}, return: iot_id}   # target NOT NULL
   - {dst: operator_iot_id,   src: OperatorID,  rule: lookup, table: employee_information, match: {employee_id: OperatorID}, return: iot_id, fallback_match: {employee_id: pct}}   # target NOT NULL; blank or unknown operator -> default operator 'pct'

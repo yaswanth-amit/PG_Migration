@@ -31,7 +31,7 @@ target:
     key: [production_date, shift_id, plant_iot_id, group_iot_id, machine_iot_id, component_iot_id, operation_number, operator_iot_id, work_order_number, heat_code, rejection_iot_id]
     sum: [rejection_quantity]
 
-depends_on: [plant_information, plant_groups, machine_information, component_information, component_operation_pricing, employee_information, shift_details, rejection_code_information]
+depends_on: [plant_information, plant_machine_groups, machine_information, component_information, component_operation_pricing, employee_information, shift_details, rejection_code_information]
 
 batching:
   strategy: date_window
@@ -49,8 +49,9 @@ columns:
 
   # --- who / what (from the parent row) ---
   - {dst: plant_iot_id,      src: p.PlantID,     rule: lookup, table: plant_information,      match: {plant_id: p.PlantID},         return: iot_id}
-  - {dst: group_iot_id,      src: p.GroupID,     rule: lookup, table: plant_groups,           match: {group_id: p.GroupID},         return: iot_id}
   - {dst: machine_iot_id,    src: p.MachineID,   rule: lookup, table: machine_information,    match: {machine_id: p.MachineID},     return: iot_id}
+  # group_iot_id = plant_machine_groups.iot_id found through the machine, as the live aggregation does (not plant_groups.iot_id). No group row -> NULL.
+  - {dst: group_iot_id,      src: p.MachineID,   rule: lookup, table: plant_machine_groups,     match: {machine_iot_id: "@machine_iot_id"}, on_miss: "null", return: iot_id}
   - {dst: component_iot_id,  src: p.ComponentID, rule: lookup, table: component_information, match: {component_id: p.ComponentID}, return: iot_id}
   - {dst: operation_iot_id,  src: p.OperationNo, rule: lookup, table: component_operation_pricing, match: {machine_iot_id: "@machine_iot_id", component_iot_id: "@component_iot_id", operation_no: p.OperationNo}, return: iot_id}
   - {dst: operator_iot_id,   src: p.OperatorID,  rule: lookup, table: employee_information,   match: {employee_id: p.OperatorID},   return: iot_id, fallback_match: {employee_id: pct}}   # blank or unknown operator -> the default operator 'pct' (owner's rule)
