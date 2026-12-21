@@ -131,8 +131,12 @@ def _rule_shift_time(col : ColumnRule, ctx : TransformContext, schema : dict) ->
     shift = pl.col(col.params["shift"])
     base = pl.col(col.params["date"]).cast(pl.Datetime("us")).dt.truncate("1d")
     if part == "start":
-        derived = base + pl.duration(seconds=shift.replace_strict(_shift_seconds(ctx, "from_time"),
-                                                                  default=None, return_dtype=pl.Int64))
+        starts = ctx.lookups.get(LookupUse(table="shift_details", keys=("shift_name",), ret="from_day"))
+        start_day_map = {n: int(v) for n, v in zip(starts["shift_name"], starts["from_day"]) if v is not None}
+        derived = (base
+                   + pl.duration(days=shift.replace_strict(start_day_map, default=0, return_dtype=pl.Int64))
+                   + pl.duration(seconds=shift.replace_strict(_shift_seconds(ctx, "from_time"),
+                                                              default=None, return_dtype=pl.Int64)))
     else:
         days = ctx.lookups.get(LookupUse(table="shift_details", keys=("shift_name",), ret="to_day"))
         day_map = {n: int(v) for n, v in zip(days["shift_name"], days["to_day"]) if v is not None}

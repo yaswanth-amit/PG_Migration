@@ -51,8 +51,8 @@ def test_passwords_stores_only_the_hash_for_a_role_that_has_none(tmp_path, monke
     code = launcher.passwords(env_file=env, input_password=feed("longenough1", "longenough1"), ask=lambda prompt="": "y")
     text = env.read_text(encoding="utf-8")
     assert code == 0
-    assert text.strip() == roles.env_line(roles.ROLE_DEV, "longenough1")
-    assert "longenough1" not in text and re.fullmatch(r"MIGRATION_DEV_PASSWORD_SHA256=[0-9a-f]{64}", text.strip())
+    assert "longenough1" not in text and re.fullmatch(r"MIGRATION_DEV_PASSWORD_SHA256=scrypt\$\d+\$\d+\$\d+\$[0-9a-f]+\$[0-9a-f]{64}", text.strip())
+    assert roles._matches("longenough1", text.strip().split("=", 1)[1])
 
 
 def test_passwords_asks_nothing_when_every_role_has_one(tmp_path, monkeypatch):
@@ -85,11 +85,13 @@ def test_the_batch_file_does_the_steps_in_order():
     assert b"\r\n" in bat and b"\n" not in bat.replace(b"\r\n", b"")          # CRLF: labels and goto need it
     assert all(b < 128 for b in bat), "the batch file must be plain ASCII"
     text = bat.decode("ascii")
-    steps = ["py -3", "-m venv", "requirements.txt", "pip install", "launcher.py odbc", "launcher.py passwords",
+    steps = ["call :find_python", "call :install_python", "-m venv", "requirements.txt", "pip install", "launcher.py odbc", "launcher.py passwords",
              "streamlit run ui_app.py"]
     positions = [text.index(s) for s in steps]
     assert positions == sorted(positions), "venv, packages, ODBC check, passwords and the page must run in this order"
     assert "venv\\Scripts\\python.exe" in text
+    assert "py -3" in text and "PrependPath=1" in text and "InstallAllUsers=0" in text   # per-user install, on the PATH
+    assert "Get-AuthenticodeSignature" in text and "Python Software Foundation" in text   # a download is run only when signed
 
 
 def test_the_env_example_holds_no_secret():

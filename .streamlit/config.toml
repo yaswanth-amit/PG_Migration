@@ -7,6 +7,10 @@ primaryColor = "#4f46e5"
 [theme.dark]
 primaryColor = "#818cf8"
 
+[server]
+address = "localhost"          # never listen on the plant network, whichever way the page is started
+enableXsrfProtection = true
+
 [browser]
 gatherUsageStats = false
 

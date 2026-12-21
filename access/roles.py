@@ -2,9 +2,13 @@
 
 Passwords are NOT in the code. Each role has one, set in the environment or in .env (never commit .env):
 
-    MIGRATION_DEV_PASSWORD_SHA256     hex SHA-256 of the Developer password (preferred)
-    MIGRATION_FIELD_PASSWORD_SHA256   hex SHA-256 of the Field Engineer password (preferred)
+    MIGRATION_DEV_PASSWORD_SHA256     hash of the Developer password (preferred)
+    MIGRATION_FIELD_PASSWORD_SHA256   hash of the Field Engineer password (preferred)
     MIGRATION_DEV_PASSWORD / MIGRATION_FIELD_PASSWORD     the password itself (if you must)
+
+The variable names keep "SHA256" so existing .env files work. New hashes are salted scrypt, written as
+scrypt$N$r$p$salt$hash (hex). An old value (64 hex characters, plain SHA-256) is still accepted; set the password
+again (start_migration.bat passwords) to move it to scrypt.
 
 A role whose password is not set cannot sign in on that PC: there is no default password. Make the lines for
 .env with:   python -m access.make_hash
@@ -16,6 +20,9 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
+import threading
+import time
 from pathlib import Path
 
 from pipeline import connections
@@ -28,6 +35,60 @@ _ENV = {
     ROLE_DEV: ("MIGRATION_DEV_PASSWORD_SHA256", "MIGRATION_DEV_PASSWORD"),
     ROLE_FIELD: ("MIGRATION_FIELD_PASSWORD_SHA256", "MIGRATION_FIELD_PASSWORD"),
 }
+
+
+_SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2 ** 14, 8, 1
+
+
+def hash_password(password : str) -> str:
+    """Salted scrypt hash of a password: scrypt$N$r$p$salt$hash (hex)."""
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32)
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${digest.hex()}"
+
+
+def _matches(candidate : str , stored : str) -> bool:
+    """Compare a candidate with a stored hash: scrypt$... or the old plain hex SHA-256. Constant-time."""
+    if stored.startswith("scrypt$"):
+        try:
+            _, n, r, p, salt, expected = stored.split("$")
+            digest = hashlib.scrypt(candidate.encode("utf-8"), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p),
+                                    dklen=len(expected) // 2)
+        except (ValueError, MemoryError):
+            return False
+        return hmac.compare_digest(digest.hex(), expected.lower())
+    return hmac.compare_digest(hashlib.sha256(candidate.encode("utf-8")).hexdigest(), stored.lower())
+
+
+# ----------------------------------------------------------------------------- guessing limit
+# The page serves every browser session from one process, so the count of wrong passwords is kept here (not per
+# session): opening a new tab does not reset it. After MAX_FAILURES wrong passwords within WINDOW_S, sign-in is
+# refused for a wait that doubles with each further failure (30 s ... 5 min).
+MAX_FAILURES, WINDOW_S = 5, 600
+_failures : list[float] = []
+_lock = threading.Lock()
+
+
+def retry_after(now : float | None = None) -> int:
+    """Seconds to wait before another sign-in is tried (0 = allowed now)."""
+    now = time.time() if now is None else now
+    with _lock:
+        recent = [t for t in _failures if now - t < WINDOW_S]
+        _failures[:] = recent
+        if len(recent) < MAX_FAILURES:
+            return 0
+        wait = min(300, 30 * 2 ** (len(recent) - MAX_FAILURES))
+        return max(0, int(recent[-1] + wait - now) + 1)
+
+
+def register_failure(now : float | None = None) -> None:
+    with _lock:
+        _failures.append(time.time() if now is None else now)
+
+
+def reset_failures() -> None:
+    with _lock:
+        _failures.clear()
 
 
 def _load() -> None:
@@ -49,10 +110,10 @@ def check_password(role : str , candidate : str) -> bool:
         return False
     _load()
     hash_name, plain_name = _ENV[role]
-    digest = (os.environ.get(hash_name) or "").strip().lower()
+    digest = (os.environ.get(hash_name) or "").strip()
     plain = os.environ.get(plain_name) or ""
     if digest:
-        return hmac.compare_digest(hashlib.sha256(candidate.encode("utf-8")).hexdigest(), digest)
+        return _matches(candidate, digest)
     if plain:
         return hmac.compare_digest(candidate.encode("utf-8"), plain.encode("utf-8"))
     return False
@@ -60,7 +121,7 @@ def check_password(role : str , candidate : str) -> bool:
 
 def env_line(role : str , password : str) -> str:
     """The line to put in .env for this role (the hash, never the password)."""
-    return f"{_ENV[role][0]}={hashlib.sha256(password.encode('utf-8')).hexdigest()}"
+    return f"{_ENV[role][0]}={hash_password(password)}"
 
 
 # ----------------------------------------------------------------------------- the role used last time

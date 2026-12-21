@@ -28,6 +28,17 @@ $$;
 
 GRANT CONNECT ON DATABASE tpm_migration TO tpm_migrator;     -- EDIT if the target database has another name
 
+-- 2a. The logical-day function used to cut autodata into windows (utility.get_logical_day).
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'utility') THEN
+        GRANT USAGE ON SCHEMA utility TO tpm_migrator;
+    ELSE
+        RAISE NOTICE 'schema utility does not exist: autodata windows cannot be planned until it does';
+    END IF;
+END
+$$;
+
 -- 2. The data schemas the mappings write to, and the history schema.
 DO $$
 DECLARE s text;
@@ -36,7 +47,11 @@ BEGIN
     LOOP
         IF EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = s) THEN
             EXECUTE format('GRANT USAGE ON SCHEMA %I TO tpm_migrator', s);
-            EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO tpm_migrator', s);
+            IF s = 'migration' THEN   -- the run history is never deleted by the tool
+                EXECUTE format('GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA %I TO tpm_migrator', s);
+            ELSE
+                EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA %I TO tpm_migrator', s);
+            END IF;
             EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO tpm_migrator', s);
         ELSE
             RAISE NOTICE 'schema % does not exist yet: nothing granted on it (run this script again after creating it)', s;

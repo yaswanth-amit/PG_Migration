@@ -15,10 +15,15 @@ def _problem(role : str | None , password : str) -> str | None:
         return "Choose your role."
     if not roles.is_configured(role):
         return f"The {role} password is not set up on this PC. Ask the developers."
+    wait = roles.retry_after()
+    if wait:
+        return f"Too many wrong passwords. Wait {wait} seconds and try again."
     if not roles.check_password(role, password or ""):
         ss.failed_logins = ss.get("failed_logins", 0) + 1
-        time.sleep(1 if ss.failed_logins < 5 else 5)               # slows down guessing
+        roles.register_failure()                                    # counted for the whole page, not per browser tab
+        time.sleep(1)
         return "Wrong password."
+    roles.reset_failures()
     return None
 
 
@@ -27,7 +32,7 @@ def render() -> None:
     _, middle, _ = st.columns([1, 1.3, 1])
     with middle:
         st.markdown(view.brand(), unsafe_allow_html=True)
-        with st.form("login"):                                   # the form draws its own frame
+        with st.form("login", clear_on_submit=True):                                   # the form draws its own frame
             last = roles.remembered_role()                       # the role used last time, so only the password is typed
             role = st.selectbox("Role", roles.ROLES, index=roles.ROLES.index(last) if last else None,
                                 placeholder="Choose your role", key="login_role")

@@ -95,7 +95,6 @@ class Ctx:
 
 def build(dev : bool) -> Ctx:
     ss = st.session_state
-    connections.use_runtime_settings(ss.get("conn_settings"))
     ms = get_mappings()
     names = list(ms.load_order)
     status, status_error = services.fetch_status()

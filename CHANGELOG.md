@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.0 (2026-12-21)
+
+**Fixes from the pre-release review**
+- `shift_time` (start part) now counts `from_day`, like the end part counts `to_day` and like `split_by_shift`: a shift that starts on
+  the next day no longer gets a start one day too early. New test.
+- `sql/create_target_role_postgres.sql`: the migration role gets USAGE on schema `utility` (`utility.get_logical_day` is called
+  for every autodata run; without it the first run failed with "permission denied"), and on `migration` it no longer gets DELETE.
+- The page keeps the typed database settings per browser session (a session provider and a per-thread override in
+  `pipeline.connections`) instead of one process-wide global: a logout or test in one tab can no longer change the database
+  another tab (or "Stop immediately") talks to.
+- `.streamlit/config.toml` makes the page listen on localhost only, however it is started, with XSRF protection on.
+- Sign-in passwords are stored as salted scrypt (`scrypt$N$r$p$salt$hash`). Old plain SHA-256 values in `.env` still work until the
+  password is set again. Wrong passwords are counted for the whole page, not per browser tab: 5 wrong in 10 minutes lock sign-in for
+  30 s, doubling to 5 min. The sign-in form clears the password after each try.
+- Server, database and driver names typed on the Connect page may not contain `;`, `{`, `}` or control characters (they could add
+  ODBC connection attributes).
+- `VERSION` and the README now match this changelog; the README counts 50 mapped tables; the `main.py` exit codes list 5 and 6;
+  `config/connections.yaml` (environment-variable names only, no secrets) stays tracked and is no longer listed in `.gitignore`.
+
+**Python install on first start**
+- `start_migration.bat` no longer stops when Python 3.11+ is missing: it asks, then installs Python 3.13 for the current user only
+  (no administrator rights) with PATH added, and goes on to create `venv` and install the packages. The installer is taken from the
+  folder `installers` if present (for a PC without internet), otherwise downloaded from python.org; it is run only when its digital
+  signature is valid and belongs to the Python Software Foundation. Answering `n` shows the manual steps as before.
+
 ## 1.1.1 (2026-12-14)
 
 **Text padding**

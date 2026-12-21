@@ -13,8 +13,16 @@ from ui import conn_form as cf
 STAGE_LOGIN, STAGE_CONNECT, STAGE_MAIN = "login", "connect", "main"
 
 
+def session_settings() -> dict | None:
+    """The typed database settings of the CALLING browser session (None when it has none).
+    Registered with pipeline.connections, so every database call made for a page reads its own session's settings,
+    never another session's (the page serves all sessions from one process)."""
+    return st.session_state.get("conn_settings")
+
+
 def init() -> None:
     """Defaults for a new session. Safe to call on every run."""
+    connections.use_runtime_provider(session_settings)
     ss = st.session_state
     ss.setdefault("stage", STAGE_LOGIN)
     ss.setdefault("role", None)                 # "Developer" or "Field Engineer", set by a successful sign-in

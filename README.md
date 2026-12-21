@@ -1,7 +1,7 @@
 # TPM migration: SQL Server → PostgreSQL
 
-**Version 1.0.2.** Copies the 31 mapped tables from SQL Server to PostgreSQL: the `master_data` tables, `production_core.autodata`
-and the shift tables of `analytics_historic`. One YAML file per table (`config/mappings/`) says where each target column comes from.
+**Version 1.2.0.** Copies the 50 mapped tables from SQL Server to PostgreSQL: the `master_data` tables (25), `production_core` (2, autodata
+and autodata_rejections), the shift tables of `analytics_historic` (4) and the `focas_core` tables (19). One YAML file per table (`config/mappings/`) says where each target column comes from.
 It is a plain copy with column mapping and lookups, plus a merge of repeated keys in the two shift tables (section 5).
 
 > Anything that changes a production system needs testing and your normal change-control review first.
@@ -25,6 +25,7 @@ It is a plain copy with column mapping and lookups, plus a merge of repeated key
 | `start_migration.bat check` | only check Python, packages and the SQL Server ODBC driver |
 
 Needs: Windows, Python 3.11 or newer, and the Microsoft ODBC Driver 17 or 18 for SQL Server (the page warns if it is missing).
+If Python is missing, `start_migration.bat` offers to install Python 3.13 for your Windows user (no administrator rights), adds it to your PATH, then creates the `venv` folder. The installer is downloaded from python.org and runs only if it is signed by the Python Software Foundation. No internet: put `python-3.13.14-amd64.exe` in a folder `installers` next to the batch file.
 No internet on the PC? Put the package files in a folder `wheels` next to the batch file and it installs from there.
 
 *Diagrams are Mermaid. They show on GitHub and in the VS Code markdown preview.*

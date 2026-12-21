@@ -4,6 +4,7 @@ import pyodbc
 import psycopg
 import json
 import os
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 import yaml
@@ -62,19 +63,43 @@ def _require(value, name : str, section : str):
 #    starts. An environment variable, not a command-line argument, so the passwords never show in a
 #    process list or a log, and are never written to disk.
 ENV_SETTINGS = "MIGRATION_CONNECTIONS_JSON"
-_RUNTIME : dict | None = None
+
+# The Streamlit page serves every browser session from ONE process, so the typed settings must never live in a
+# process-wide global (one session's logout or test would change the database another session talks to).
+#  * a per-THREAD override (use_runtime_settings): the connection test, and tests;
+#  * a PROVIDER (use_runtime_provider): the page registers a function that returns the calling session's own settings.
+_local = threading.local()
+_provider = None
 
 
 def use_runtime_settings(settings : dict | None) -> None:
-    """Use these settings instead of connections.yaml (None: back to the file)."""
-    global _RUNTIME
-    _RUNTIME = settings
+    """Use these settings instead of connections.yaml on THIS thread (None: back to the file)."""
+    _local.settings = settings
+
+
+def current_override() -> dict | None:
+    """The settings set on this thread with use_runtime_settings, if any."""
+    return getattr(_local, "settings", None)
+
+
+def use_runtime_provider(provider) -> None:
+    """Register a function () -> settings dict | None, asked every time settings are needed (the page's own session)."""
+    global _provider
+    _provider = provider
 
 
 def runtime_settings() -> dict | None:
-    """The typed settings in force: set in this process, else handed over by the environment, else None."""
-    if _RUNTIME:
-        return _RUNTIME
+    """The typed settings in force: set on this thread, else the session's (provider), else handed over by the
+    environment, else None."""
+    if current_override():
+        return current_override()
+    if _provider is not None:
+        try:
+            from_session = _provider()
+        except Exception:                           # noqa: BLE001 - no session here (a plain script): carry on
+            from_session = None
+        if from_session:
+            return from_session
     text = os.environ.get(ENV_SETTINGS)
     if not text:
         return None

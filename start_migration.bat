@@ -19,18 +19,29 @@ echo   TPM Data Migration   v%VERSION%
 echo ===================================================
 echo.
 
-REM ---- 1. Python 3.11 or newer -------------------------------------------------
+REM ---- 1. Python 3.11 or newer (installed for this user when it is missing) -----
 set "PY_CMD="
-call :try py -3
-if not defined PY_CMD call :try python
-if not defined PY_CMD for %%V in (314 313 312 311) do if not defined PY_CMD if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" call :try "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"
-if not defined PY_CMD for %%V in (314 313 312 311) do if not defined PY_CMD if exist "%ProgramFiles%\Python%%V\python.exe" call :try "%ProgramFiles%\Python%%V\python.exe"
+call :find_python
 
 if defined PY_CMD goto have_python
-echo [ERROR] Python 3.11 or newer was not found on this PC.
+echo [1/4] Python 3.11 or newer was not found on this PC.
+call :install_python
+if errorlevel 1 goto python_manual
+call :find_python
+if defined PY_CMD goto have_python
+echo Python was installed, but this window cannot see it yet.
+echo Close this window and start this file again.
+echo.
+pause
+exit /b 1
+
+:python_manual
+echo.
+echo [ERROR] Python 3.11 or newer is needed and was not installed.
 echo.
 echo   Install it from https://www.python.org/downloads/
 echo   and tick "Add python.exe to PATH" in the installer. Then start this file again.
+echo   (No internet? Put python-%PY_VER%-%PY_ARCH%.exe in a folder called installers next to this file.)
 echo.
 pause
 exit /b 1
@@ -41,7 +52,7 @@ echo [1/4] Python found:
 echo.
 %PY_CMD% launcher.py pathcheck
 
-REM ---- 2. Virtual environment in the folder venv ------------------------------
+REM ---- 2. Virtual environment in the folder venv (made with the Python found above) ----
 set "VPY=%~dp0venv\Scripts\python.exe"
 if not exist "%VPY%" goto make_venv
 "%VPY%" --version >nul 2>&1
@@ -150,6 +161,60 @@ if errorlevel 1 (
 )
 pause
 exit /b 0
+
+REM ---- :find_python   sets PY_CMD to the first Python 3.11 or newer it finds -------
+:find_python
+call :try py -3
+if not defined PY_CMD call :try python
+if not defined PY_CMD for %%V in (314 313 312 311) do if not defined PY_CMD if exist "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe" call :try "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"
+if not defined PY_CMD for %%V in (314 313 312 311) do if not defined PY_CMD if exist "%ProgramFiles%\Python%%V\python.exe" call :try "%ProgramFiles%\Python%%V\python.exe"
+exit /b 0
+
+REM ---- :install_python   asks, then installs Python for this user only (no admin needed).
+REM      The installer adds Python to the user's PATH. It comes from the folder installers
+REM      if the file is there, otherwise it is downloaded from python.org and its digital
+REM      signature (Python Software Foundation) is checked before it runs.
+:install_python
+set "PY_VER=3.13.14"
+set "PY_ARCH=amd64"
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "PY_ARCH=arm64"
+set "PY_EXE=python-%PY_VER%-%PY_ARCH%.exe"
+set "PY_URL=https://www.python.org/ftp/python/%PY_VER%/%PY_EXE%"
+set "PY_FILE="
+set "PY_DOWNLOADED="
+if exist "%~dp0installers\%PY_EXE%" set "PY_FILE=%~dp0installers\%PY_EXE%"
+
+echo.
+echo   Python %PY_VER% can be installed for you now, for your Windows user only.
+echo   It is added to your PATH. No administrator rights are needed.
+set "ANSWER=Y"
+set /p "ANSWER=  Install it now? [Y/n] "
+if /i "%ANSWER%"=="n" exit /b 1
+if /i "%ANSWER%"=="no" exit /b 1
+if defined PY_FILE goto py_check_signature
+
+set "PY_FILE=%TEMP%\%PY_EXE%"
+set "PY_DOWNLOADED=1"
+echo   Downloading %PY_URL% ...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri $env:PY_URL -OutFile $env:PY_FILE } catch { Write-Host ('  ' + $_.Exception.Message); exit 1 }"
+if errorlevel 1 goto py_failed
+
+:py_check_signature
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$s = Get-AuthenticodeSignature -LiteralPath $env:PY_FILE; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike '*Python Software Foundation*') { Write-Host '  The installer is not signed by the Python Software Foundation. It was not run.'; exit 1 }"
+if errorlevel 1 goto py_failed
+
+echo   Installing Python %PY_VER% ... this takes a minute.
+start /wait "" "%PY_FILE%" /quiet InstallAllUsers=0 PrependPath=1 Include_launcher=1 Include_pip=1 Include_test=0 Include_doc=0 Shortcuts=0
+if errorlevel 1 goto py_failed
+if defined PY_DOWNLOADED del /q "%PY_FILE%" >nul 2>&1
+echo   Python %PY_VER% is installed and added to your PATH.
+echo.
+exit /b 0
+
+:py_failed
+if defined PY_DOWNLOADED del /q "%PY_FILE%" >nul 2>&1
+echo   Python could not be installed automatically.
+exit /b 1
 
 REM ---- :try <python command>   sets PY_CMD when that Python is 3.11 or newer ------
 :try

@@ -39,7 +39,7 @@ CREATE TABLE IF NOT EXISTS migration.table_run (
     UNIQUE (run_id, table_name)
 );
 
--- One row per time window of a large table (autodata): the 15-day batches. Makes a run resumable.
+-- One row per time window of a large table (autodata): the windows (logical months). Makes a run resumable.
 CREATE TABLE IF NOT EXISTS migration.window_run (
     id               bigserial   PRIMARY KEY,
     run_id           uuid        NOT NULL REFERENCES migration.run(run_id) ON DELETE CASCADE,

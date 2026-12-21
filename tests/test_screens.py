@@ -431,7 +431,7 @@ def test_the_test_restores_the_settings_that_were_in_force(monkeypatch):
     monkeypatch.setattr(connections, "target_connection", bad)
     result = cf.test_connection(cf.build_settings(VALUES), VALUES)
     assert result["ok"] is False and "p}w" not in result["source"][1] + result["target"][1]
-    assert connections._RUNTIME is before
+    assert connections.current_override() is before
 
 
 def test_role_passwords_hash_plain_and_none(monkeypatch):
@@ -448,7 +448,7 @@ def test_role_passwords_hash_plain_and_none(monkeypatch):
 def test_the_env_line_holds_the_hash_never_the_password():
     line = roles.env_line(ROLE_FIELD, "s3cret")
     assert line.startswith("MIGRATION_FIELD_PASSWORD_SHA256=") and "s3cret" not in line
-    assert line.split("=")[1] == hashlib.sha256(b"s3cret").hexdigest()
+    assert roles._matches("s3cret", line.split("=", 1)[1])
 
 
 # ---------------------------------------------------------------- the result check on the page
@@ -805,3 +805,53 @@ def test_the_help_text_matches_the_tool():
                  "MIGRATION_COUNT_WORKERS", "MIGRATION_SOURCE_QUERY_TIMEOUT_S", "MIGRATION_LOCK_TIMEOUT_S"):
         assert name in text and name in example
     assert f"6 pre-flight failed" in text and main.EXIT_PREFLIGHT_FAILED == 6 and main.EXIT_STOPPED == 5
+
+
+def test_new_hashes_are_salted_scrypt_and_old_sha256_values_still_work(monkeypatch):
+    first, second = roles.hash_password("same-password-1"), roles.hash_password("same-password-1")
+    assert first != second and first.startswith("scrypt$")                      # a random salt: equal passwords differ
+    assert roles._matches("same-password-1", first) and not roles._matches("other-password", first)
+    assert not roles._matches("x", "scrypt$broken")                              # a damaged value never signs anyone in
+    monkeypatch.setenv("MIGRATION_DEV_PASSWORD_SHA256", first)
+    assert roles.check_password(ROLE_DEV, "same-password-1") and not roles.check_password(ROLE_DEV, "nope")
+    monkeypatch.setenv("MIGRATION_DEV_PASSWORD_SHA256", hashlib.sha256(b"legacy-pass-1").hexdigest())
+    assert roles.check_password(ROLE_DEV, "legacy-pass-1")                       # the old format still opens the page
+
+
+def test_too_many_wrong_passwords_lock_sign_in_for_the_whole_page_not_one_tab():
+    roles.reset_failures()
+    try:
+        for i in range(roles.MAX_FAILURES - 1):
+            roles.register_failure(now=1000.0 + i)
+        assert roles.retry_after(now=1010.0) == 0
+        roles.register_failure(now=1010.0)
+        assert 0 < roles.retry_after(now=1011.0) <= 30
+        assert roles.retry_after(now=1100.0) == 0                                # the wait is over
+        assert roles.retry_after(now=1010.0 + roles.WINDOW_S + 1) == 0           # old failures are forgotten
+    finally:
+        roles.reset_failures()
+
+
+def test_settings_are_per_thread_and_a_provider_serves_each_session():
+    import threading
+    mine = {"source": {"server": "mine"}, "target": {"host": "mine"}}
+    seen = {}
+    connections.use_runtime_provider(lambda: mine if threading.current_thread().name == "A" else None)
+    try:
+        def look():
+            seen[threading.current_thread().name] = connections.runtime_settings()
+        threads = [threading.Thread(target=look, name=n) for n in ("A", "B")]
+        [t.start() for t in threads]; [t.join() for t in threads]
+        assert seen["A"] == mine and seen["B"] is None                           # B never sees A's databases
+        connections.use_runtime_settings({"source": {"server": "x"}, "target": {"host": "x"}})
+        t = threading.Thread(target=look, name="A"); t.start(); t.join()
+        assert seen["A"] == mine                                                 # a thread override does not leak across threads
+    finally:
+        connections.use_runtime_provider(None)
+        connections.use_runtime_settings(None)
+
+
+def test_a_server_or_database_name_cannot_add_odbc_attributes():
+    for key in ("src_server", "src_database"):
+        assert any("must not contain" in p for p in cf.validate(dict(VALUES, **{key: "S;Encrypt=no"})))
+    assert not any("must not contain" in p for p in cf.validate(VALUES))

@@ -328,7 +328,7 @@ def connection_info() -> dict:
     """Host and database names only: from the settings typed on the screen when there are any, else straight
     from connections.yaml. Passwords are never read here."""
     from pipeline import connections
-    typed = connections._RUNTIME
+    typed = connections.runtime_settings()
     if typed:
         raw = {"source": {k: typed["source"].get(k) for k in ("server", "database")},
                "target": {k: typed["target"].get(k) for k in ("host", "port", "database")}}

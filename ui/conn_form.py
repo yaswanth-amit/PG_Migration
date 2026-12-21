@@ -94,6 +94,10 @@ def validate(values : dict) -> list[str]:
         problems.append("SQL Server: password is empty.")
     if not values.get("tgt_password"):
         problems.append("PostgreSQL: password is empty.")
+    for key, label in (("src_server", "SQL Server: server"), ("src_database", "SQL Server: database"),
+                       ("src_driver", "SQL Server: driver")):
+        if any(ch in str(values.get(key, "")) for ch in ";{}") or any(ord(ch) < 32 for ch in str(values.get(key, ""))):
+            problems.append(f"{label} must not contain ; {{ }} or control characters.")
     port = str(values.get("tgt_port", "")).strip()
     if not port.isdigit() or not 1 <= int(port) <= 65535:
         problems.append("PostgreSQL: port must be a number between 1 and 65535.")
@@ -140,7 +144,7 @@ def test_connection(settings : dict, values : dict | None = None) -> dict:
     Returns {"source": (ok, text), "target": (ok, text), "tracking": True/False/None, "ok": bool}.
     The settings in force before the test are put back afterwards."""
     values = values or {}
-    previous = connections._RUNTIME
+    previous = connections.current_override()
     connections.use_runtime_settings(settings)
     result = {"source": (False, ""), "target": (False, ""), "tracking": None}
     try:

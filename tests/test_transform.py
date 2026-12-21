@@ -441,6 +441,7 @@ def test_shift_time_uses_the_source_value_else_the_shift_times_of_shift_details(
         "from_time": pl.DataFrame({"shift_name": ["FIRST", "THIRD"], "from_time": [dt(1900, 1, 1, 6), dt(2023, 7, 27, 22)]}),
         "to_time": pl.DataFrame({"shift_name": ["FIRST", "THIRD"], "to_time": [dt(1900, 1, 1, 14), dt(2023, 7, 27, 6)]}),
         "to_day": pl.DataFrame({"shift_name": ["FIRST", "THIRD"], "to_day": [0, 1]}),
+        "from_day": pl.DataFrame({"shift_name": ["FIRST", "THIRD"], "from_day": [0, 0]}),
     }
 
     class Lk:
@@ -455,6 +456,32 @@ def test_shift_time_uses_the_source_value_else_the_shift_times_of_shift_details(
     got = df.select(start.alias("start"), end.alias("end"))
     assert got["start"].to_list() == [dt(2025, 3, 10, 6), dt(2025, 3, 10, 22), dt(2025, 1, 1, 7, 7), None]
     assert got["end"].to_list() == [dt(2025, 3, 10, 14), dt(2025, 3, 11, 6), dt(2025, 1, 1, 7, 7), None]
+
+
+def test_shift_time_start_counts_from_day_like_the_end_counts_to_day():
+    from datetime import datetime as dt
+    from pipeline.lookups import LookupUse
+    from pipeline.mapping_config import ColumnRule
+    from pipeline.shifts import _rule_shift_time
+
+    frames = {
+        "from_time": pl.DataFrame({"shift_name": ["LATE"], "from_time": [dt(1900, 1, 1, 1)]}),
+        "to_time": pl.DataFrame({"shift_name": ["LATE"], "to_time": [dt(1900, 1, 1, 5)]}),
+        "from_day": pl.DataFrame({"shift_name": ["LATE"], "from_day": [1]}),
+        "to_day": pl.DataFrame({"shift_name": ["LATE"], "to_day": [1]}),
+    }
+
+    class Lk:
+        def get(self, use: LookupUse):
+            return frames[use.ret]
+
+    c = ctx({}, lookups=Lk())
+    df = pl.DataFrame({"S": [None], "pDate": [dt(2025, 3, 10)], "Shift": ["LATE"]})
+    start = _rule_shift_time(ColumnRule("a", "S", "shift_time", {"part": "start", "date": "pDate", "shift": "Shift"}), c, {})
+    end = _rule_shift_time(ColumnRule("b", "S", "shift_time", {"part": "end", "date": "pDate", "shift": "Shift"}), c, {})
+    got = df.select(start.alias("start"), end.alias("end"))
+    assert got["start"].to_list() == [dt(2025, 3, 11, 1)]
+    assert got["end"].to_list() == [dt(2025, 3, 11, 5)]
 
 
 def _operator_frames(with_default=True):

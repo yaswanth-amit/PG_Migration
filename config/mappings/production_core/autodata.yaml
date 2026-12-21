@@ -1,6 +1,6 @@
 # Mapping: dbo.autodata (SQL Server) -> production_core.autodata (PostgreSQL)
 # Status: all questions answered - awaiting final approval
-# Wave: after all master_data tables. This is the large transaction table: batched in 15-day windows.
+# Wave: after all master_data tables. This is the large transaction table: batched in logical-month windows.
 # Conventions (null handling, no dropped rows, lookups): see ../master_data/_conventions.yaml
 #
 # Two conventions used here that the master_data files did not need:

@@ -7,7 +7,8 @@
 
 Exit codes: 0 finished, 1 a table failed, 2 bad request (selection, options, missing confirmation),
 3 the migration tracking schema is missing in the target database,
-4 another migration run already holds the lock for this target database.
+4 another migration run already holds the lock for this target database,
+5 stopped on request (the Stop button, or Ctrl+C), 6 a pre-flight check failed (see --skip-preflight).
 """
 import argparse
 import os
