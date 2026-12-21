@@ -818,20 +818,6 @@ def test_new_hashes_are_salted_scrypt_and_old_sha256_values_still_work(monkeypat
     assert roles.check_password(ROLE_DEV, "legacy-pass-1")                       # the old format still opens the page
 
 
-def test_too_many_wrong_passwords_lock_sign_in_for_the_whole_page_not_one_tab():
-    roles.reset_failures()
-    try:
-        for i in range(roles.MAX_FAILURES - 1):
-            roles.register_failure(now=1000.0 + i)
-        assert roles.retry_after(now=1010.0) == 0
-        roles.register_failure(now=1010.0)
-        assert 0 < roles.retry_after(now=1011.0) <= 30
-        assert roles.retry_after(now=1100.0) == 0                                # the wait is over
-        assert roles.retry_after(now=1010.0 + roles.WINDOW_S + 1) == 0           # old failures are forgotten
-    finally:
-        roles.reset_failures()
-
-
 def test_settings_are_per_thread_and_a_provider_serves_each_session():
     import threading
     mine = {"source": {"server": "mine"}, "target": {"host": "mine"}}

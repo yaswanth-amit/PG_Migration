@@ -21,8 +21,6 @@ import hmac
 import json
 import os
 import secrets
-import threading
-import time
 from pathlib import Path
 
 from pipeline import connections
@@ -58,37 +56,6 @@ def _matches(candidate : str , stored : str) -> bool:
             return False
         return hmac.compare_digest(digest.hex(), expected.lower())
     return hmac.compare_digest(hashlib.sha256(candidate.encode("utf-8")).hexdigest(), stored.lower())
-
-
-# ----------------------------------------------------------------------------- guessing limit
-# The page serves every browser session from one process, so the count of wrong passwords is kept here (not per
-# session): opening a new tab does not reset it. After MAX_FAILURES wrong passwords within WINDOW_S, sign-in is
-# refused for a wait that doubles with each further failure (30 s ... 5 min).
-MAX_FAILURES, WINDOW_S = 5, 600
-_failures : list[float] = []
-_lock = threading.Lock()
-
-
-def retry_after(now : float | None = None) -> int:
-    """Seconds to wait before another sign-in is tried (0 = allowed now)."""
-    now = time.time() if now is None else now
-    with _lock:
-        recent = [t for t in _failures if now - t < WINDOW_S]
-        _failures[:] = recent
-        if len(recent) < MAX_FAILURES:
-            return 0
-        wait = min(300, 30 * 2 ** (len(recent) - MAX_FAILURES))
-        return max(0, int(recent[-1] + wait - now) + 1)
-
-
-def register_failure(now : float | None = None) -> None:
-    with _lock:
-        _failures.append(time.time() if now is None else now)
-
-
-def reset_failures() -> None:
-    with _lock:
-        _failures.clear()
 
 
 def _load() -> None:

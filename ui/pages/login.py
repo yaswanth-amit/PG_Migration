@@ -1,6 +1,4 @@
 """Screen 1: choose a role and enter its password. Nothing else is shown until that works."""
-import time
-
 import streamlit as st
 
 from access import roles
@@ -15,15 +13,9 @@ def _problem(role : str | None , password : str) -> str | None:
         return "Choose your role."
     if not roles.is_configured(role):
         return f"The {role} password is not set up on this PC. Ask the developers."
-    wait = roles.retry_after()
-    if wait:
-        return f"Too many wrong passwords. Wait {wait} seconds and try again."
     if not roles.check_password(role, password or ""):
         ss.failed_logins = ss.get("failed_logins", 0) + 1
-        roles.register_failure()                                    # counted for the whole page, not per browser tab
-        time.sleep(1)
         return "Wrong password."
-    roles.reset_failures()
     return None
 
 

@@ -12,8 +12,7 @@
   another tab (or "Stop immediately") talks to.
 - `.streamlit/config.toml` makes the page listen on localhost only, however it is started, with XSRF protection on.
 - Sign-in passwords are stored as salted scrypt (`scrypt$N$r$p$salt$hash`). Old plain SHA-256 values in `.env` still work until the
-  password is set again. Wrong passwords are counted for the whole page, not per browser tab: 5 wrong in 10 minutes lock sign-in for
-  30 s, doubling to 5 min. The sign-in form clears the password after each try.
+  password is set again. The sign-in form clears the password after each try.
 - Server, database and driver names typed on the Connect page may not contain `;`, `{`, `}` or control characters (they could add
   ODBC connection attributes).
 - `VERSION` and the README now match this changelog; the README counts 50 mapped tables; the `main.py` exit codes list 5 and 6;
